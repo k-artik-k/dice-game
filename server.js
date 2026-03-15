@@ -10,6 +10,7 @@ const app = express();
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: '*' } });
 
+app.set('trust proxy', true);
 app.use(express.static(path.join(__dirname, 'public')));
 
 // ── Constants ──────────────────────────────────────────────
