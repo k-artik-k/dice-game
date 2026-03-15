@@ -1,5 +1,5 @@
 {
-  "name": "gundata",
+  "name": "dicegame",
   "version": "1.0.0",
   "description": "Dice Game – A multiplayer dice board game with virtual coins",
   "main": "server.js",
