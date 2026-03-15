@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="description" content="Roll & Stake – A premium multiplayer dice board game with virtual coins. Play with friends!">
+  <title>Roll & Stake – Virtual Dice Casino</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- LOBBY SCREEN -->
+  <div id="screen-lobby" class="screen active">
+    <div class="lobby-container">
+      <div class="lobby-logo">
+        <div class="logo-icon">
+          <img src="/assets/die_6.svg" alt="Dice" class="logo-die">
+        </div>
+        <h1>Roll & Stake</h1>
+        <p class="lobby-subtitle">Virtual Dice Casino</p>
+      </div>
+
+      <div class="lobby-card">
+        <label class="lobby-label" for="player-name">Display Name</label>
+        <div class="name-input-row">
+          <input type="text" id="player-name" placeholder="Enter your name" maxlength="20" autocomplete="off">
+          <button id="btn-random-name" class="btn-icon" title="Generate random name">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 4v6h6"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+          </button>
+        </div>
+
+        <button id="btn-create" class="btn-primary">Create Private Room</button>
+
+        <div class="lobby-divider"><span>or join existing</span></div>
+
+        <label class="lobby-label" for="room-code-input">Room Code</label>
+        <input type="text" id="room-code-input" placeholder="Enter 6-character code" maxlength="6" autocomplete="off" style="text-transform:uppercase">
+        <button id="btn-join" class="btn-secondary">Join Room</button>
+      </div>
+
+      <div class="lobby-footer">
+        <button id="btn-theme-lobby" class="btn-icon theme-toggle" title="Toggle theme">
+          <svg id="theme-icon-lobby" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+        <span class="lobby-note">Virtual coins only — no real money</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- GAME SCREEN -->
+  <div id="screen-game" class="screen">
+    <!-- Top HUD -->
+    <div id="game-hud">
+      <div class="hud-left">
+        <div id="hud-balance" class="hud-item">
+          <span class="hud-label">Balance</span>
+          <span id="balance-value">1,000</span>
+        </div>
+      </div>
+      <div class="hud-center">
+        <div id="hud-round" class="hud-item">
+          <span class="hud-label">Round</span>
+          <span id="round-value">1</span>
+        </div>
+        <div id="hud-phase" class="phase-badge">WAITING</div>
+      </div>
+      <div class="hud-right">
+        <button id="btn-share" class="btn-icon" title="Share room">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
+        </button>
+        <button id="btn-sound" class="btn-icon" title="Toggle sound">
+          <svg id="sound-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+        </button>
+        <button id="btn-theme-game" class="btn-icon theme-toggle" title="Toggle theme">
+          <svg id="theme-icon-game" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+        <button id="btn-chat-toggle" class="btn-icon chat-badge-container" title="Open chat">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span id="chat-unread" class="chat-badge" style="display:none">0</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Betting Timer Bar -->
+    <div id="betting-timer-bar">
+      <div id="betting-timer-fill"></div>
+      <span id="betting-timer-text">20s</span>
+    </div>
+
+    <!-- Match Timer -->
+    <div id="match-timer">
+      <span id="match-timer-text">30:00</span>
+    </div>
+
+    <!-- Chip Selector -->
+    <div id="chip-selector" style="display:none">
+      <button class="chip-btn active" data-value="100">100</button>
+      <button class="chip-btn" data-value="200">200</button>
+      <button class="chip-btn" data-value="500">500</button>
+      <button class="chip-btn" data-value="1000">1K</button>
+    </div>
+
+    <!-- Board Container -->
+    <div id="board-wrapper">
+      <div id="game-board">
+        <!-- Row 1: 1 2 3 4 -->
+        <div class="board-cell" data-number="1">
+          <span class="cell-number">1</span>
+          <div class="chip-stack" data-number="1"></div>
+        </div>
+        <div class="board-cell" data-number="2">
+          <span class="cell-number">2</span>
+          <div class="chip-stack" data-number="2"></div>
+        </div>
+        <div class="board-cell" data-number="3">
+          <span class="cell-number">3</span>
+          <div class="chip-stack" data-number="3"></div>
+        </div>
+        <div class="board-cell" data-number="4">
+          <span class="cell-number">4</span>
+          <div class="chip-stack" data-number="4"></div>
+        </div>
+
+        <!-- Row 2: 5 | Ritual Center (2 cols) | 6 -->
+        <div class="board-cell" data-number="5">
+          <span class="cell-number">5</span>
+          <div class="chip-stack" data-number="5"></div>
+        </div>
+
+        <div id="ritual-center">
+          <img src="/assets/ritual_center.png" alt="Ritual center" id="ritual-img">
+        </div>
+
+        <div class="board-cell" data-number="6">
+          <span class="cell-number">6</span>
+          <div class="chip-stack" data-number="6"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Dice Area (BELOW the board) -->
+    <div id="dice-section">
+      <div id="dice-area">
+        <div class="die" id="die-0"><img src="/assets/die_1.svg" alt=""></div>
+        <div class="die" id="die-1"><img src="/assets/die_1.svg" alt=""></div>
+        <div class="die" id="die-2"><img src="/assets/die_1.svg" alt=""></div>
+        <div class="die" id="die-3"><img src="/assets/die_1.svg" alt=""></div>
+        <div class="die" id="die-4"><img src="/assets/die_1.svg" alt=""></div>
+        <div class="die" id="die-5"><img src="/assets/die_1.svg" alt=""></div>
+      </div>
+    </div>
+
+    <!-- Payout Overlay -->
+    <div id="payout-overlay" style="display:none">
+      <div id="payout-content"></div>
+    </div>
+
+    <!-- Players Bar -->
+    <div id="players-bar"></div>
+
+    <!-- Chat Panel -->
+    <div id="chat-panel" class="chat-hidden">
+      <div id="chat-header">
+        <span>Room Chat</span>
+        <button id="btn-chat-close" class="btn-icon">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div id="chat-messages"></div>
+      <div id="chat-input-area">
+        <input type="text" id="chat-input" placeholder="Type a message..." maxlength="200" autocomplete="off">
+        <button id="btn-chat-send" class="btn-icon">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Share Modal -->
+    <div id="share-modal" class="modal" style="display:none">
+      <div class="modal-content">
+        <h3>Share Room</h3>
+        <div id="room-code-display" class="room-code-big"></div>
+        <div id="qr-code-container"></div>
+        <button id="btn-copy-link" class="btn-secondary">Copy Invite Link</button>
+        <button id="btn-close-modal" class="btn-icon modal-close">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- LEADERBOARD SCREEN -->
+  <div id="screen-leaderboard" class="screen">
+    <div class="leaderboard-container">
+      <h2 class="leaderboard-title">Game Over</h2>
+      <p class="leaderboard-sub">Final Standings</p>
+      <div id="leaderboard-podium"></div>
+      <div id="leaderboard-list"></div>
+      <button id="btn-play-again" class="btn-primary">Play Again</button>
+    </div>
+    <canvas id="confetti-canvas"></canvas>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="game.js"></script>
+</body>
+</html>
