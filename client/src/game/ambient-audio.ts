@@ -10,8 +10,10 @@ export class TabletopAudio {
   private ambienceGain: GainNode | null = null;
   private sfxGain: GainNode | null = null;
   private running = false;
+  private ambienceAllowed = false;
   private birdTimer: number | null = null;
-  private sources: AudioNode[] = [];
+  private sources: AudioScheduledSourceNode[] = [];
+  private bedNodes: AudioNode[] = [];
 
   public ambienceVolume: number;
   public ambienceMuted: boolean;
@@ -32,7 +34,7 @@ export class TabletopAudio {
       if (!this.ctx) {
         this.ctx = new AudioCtx();
         this.ambienceGain = this.ctx.createGain();
-        this.ambienceGain.gain.value = this.ambienceMuted ? 0 : this.ambienceVolume;
+        this.ambienceGain.gain.value = this.ambienceMuted || !this.ambienceAllowed ? 0 : this.ambienceVolume;
         this.ambienceGain.connect(this.ctx.destination);
 
         this.sfxGain = this.ctx.createGain();
@@ -42,13 +44,13 @@ export class TabletopAudio {
       if (this.ctx.state === 'suspended') {
         this.ctx.resume().catch(() => {});
       }
-      if (!this.running && this.ctx.state === 'running') {
+      if (this.ambienceAllowed && !this.running && this.ctx.state === 'running') {
         this.startAmbienceBeds();
-      } else if (!this.running) {
+      } else if (this.ambienceAllowed && !this.running) {
         this.ctx.addEventListener(
           'statechange',
           () => {
-            if (this.ctx && this.ctx.state === 'running' && !this.running) {
+            if (this.ambienceAllowed && this.ctx && this.ctx.state === 'running' && !this.running) {
               this.startAmbienceBeds();
             }
           },
@@ -60,12 +62,58 @@ export class TabletopAudio {
     }
   }
 
+  public enableAmbience(): void {
+    this.ambienceAllowed = true;
+    this.unlock();
+    if (this.ambienceGain && this.ctx) {
+      const target = this.ambienceMuted ? 0 : this.ambienceVolume;
+      this.ambienceGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.12);
+    }
+    if (this.ctx && this.ctx.state === 'running' && !this.running) {
+      this.startAmbienceBeds();
+    }
+  }
+
+  public stopAmbience(): void {
+    this.ambienceAllowed = false;
+    this.running = false;
+    if (this.birdTimer !== null) {
+      clearTimeout(this.birdTimer);
+      this.birdTimer = null;
+    }
+    if (this.ambienceGain && this.ctx) {
+      try {
+        this.ambienceGain.gain.cancelScheduledValues(this.ctx.currentTime);
+        this.ambienceGain.gain.setValueAtTime(0, this.ctx.currentTime);
+      } catch {
+        // ignore
+      }
+    }
+    for (const s of this.sources) {
+      try {
+        s.stop();
+        s.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+    for (const n of this.bedNodes) {
+      try {
+        n.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+    this.sources = [];
+    this.bedNodes = [];
+  }
+
   public setAmbienceVolume(vol: number): void {
     const clamped = Math.max(0, Math.min(1, vol));
     this.ambienceVolume = clamped;
     localStorage.setItem(STORAGE_VOL, String(clamped));
+    const target = this.ambienceMuted || !this.ambienceAllowed ? 0 : clamped;
     if (this.ambienceGain && this.ctx) {
-      const target = this.ambienceMuted ? 0 : clamped;
       this.ambienceGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.08);
     }
   }
@@ -74,7 +122,8 @@ export class TabletopAudio {
     this.ambienceMuted = muted;
     localStorage.setItem(STORAGE_MUTE, muted ? '1' : '0');
     if (this.ambienceGain && this.ctx) {
-      this.ambienceGain.gain.setTargetAtTime(muted ? 0 : this.ambienceVolume, this.ctx.currentTime, 0.08);
+      const target = muted || !this.ambienceAllowed ? 0 : this.ambienceVolume;
+      this.ambienceGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.08);
     }
   }
 
@@ -138,6 +187,7 @@ export class TabletopAudio {
     windSrc.start();
     lfo.start();
     this.sources.push(windSrc, lfo);
+    this.bedNodes.push(windFilter, windGain, lfoDepth);
 
     // 2. Extremely distant crowd murmur (very low volume band-passed pink noise bed)
     const crowdBuf = this.createNoiseBuffer(8, true);
@@ -166,6 +216,7 @@ export class TabletopAudio {
     crowdSrc.start();
     crowdLfo.start();
     this.sources.push(crowdSrc, crowdLfo);
+    this.bedNodes.push(crowdFilter, crowdGain, crowdLfo, crowdDepth);
 
     // 3. Occasional distant birds
     this.scheduleNextBird();
@@ -276,22 +327,12 @@ export class TabletopAudio {
   }
 
   public dispose(): void {
-    this.running = false;
-    if (this.birdTimer !== null) {
-      clearTimeout(this.birdTimer);
-      this.birdTimer = null;
-    }
-    for (const s of this.sources) {
-      try {
-        (s as AudioScheduledSourceNode).stop();
-      } catch {
-        // ignore
-      }
-    }
-    this.sources = [];
+    this.stopAmbience();
     if (this.ctx) {
       this.ctx.close().catch(() => {});
       this.ctx = null;
+      this.ambienceGain = null;
+      this.sfxGain = null;
     }
   }
 }

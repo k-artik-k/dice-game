@@ -25,8 +25,10 @@ import {
 } from '../lib/session.ts';
 import { showToast } from '../lib/toast.ts';
 import { tabletopAudio } from '../game/ambient-audio.ts';
+import { VoiceChat, type VoicePeerState } from '../game/voice-chat.ts';
 import { TabletopScene } from '../game/tabletop-scene.ts';
 import { renderErrorPage, type ErrorKind } from './error-pages.ts';
+import { rollDiceFromSeed, sha256Hex } from '../../../src/rules.ts';
 import type { ChatMessage, DieValue, LeaderboardEntry, ReactionEvent, RoomSnapshot } from '../../../src/types.ts';
 
 const PHASE_LABELS: Record<string, string> = {
@@ -131,6 +133,10 @@ export function mountPlayPage(
   let enteredPin = '';
   let pinNeeded = false;
   let pendingConfirmCell: DieValue | null = null;
+  let isSpectating = new URLSearchParams(window.location.search).get('watch') === '1';
+  let pendingLeavePath: string | null = null;
+  let verifiedRounds = new Map<number, 'ok' | 'fail'>();
+  let lastAmbienceMatchKey = '';
 
   const sessionToken = getSessionToken();
 
@@ -143,9 +149,96 @@ export function mountPlayPage(
     return true;
   };
 
+  const syncVoiceButtons = () => {
+    const label = !voice.isActive() ? 'Mic' : voice.isMuted() ? 'Muted' : 'Mic on';
+    const clsOn = voice.isActive() && !voice.isMuted();
+    for (const sel of ['#btn-voice-toggle', '#btn-lobby-mic']) {
+      const btn = root.querySelector(sel) as HTMLButtonElement | null;
+      if (!btn) continue;
+      btn.textContent = label;
+      btn.classList.toggle('btn-voice-on', clsOn);
+      btn.classList.toggle('btn-voice-muted', voice.isActive() && voice.isMuted());
+    }
+    const speaking = voice.getSpeakingIds();
+    root.querySelectorAll<HTMLElement>('[data-roster-pid]').forEach(el => {
+      const pid = el.dataset.rosterPid || '';
+      const dot = el.querySelector('.voice-dot') as HTMLElement | null;
+      if (!dot) return;
+      const peer = voice.getPeerStates().get(pid);
+      const isMe = state && pid === state.myPlayerId;
+      const isOn = isMe ? voice.isActive() : Boolean(peer?.active);
+      const isSpk = speaking.has(pid) || (isMe && speaking.has('me'));
+      dot.hidden = !isOn;
+      dot.classList.toggle('speaking', isSpk);
+      dot.classList.toggle('muted', Boolean(isMe ? voice.isMuted() : peer?.muted));
+    });
+  };
+
+  const voice = new VoiceChat({
+    send,
+    onStatusChange: syncVoiceButtons,
+    onSpeakingChange: ids => {
+      if (scene && state) {
+        const mapped = new Set<string>(ids);
+        if (mapped.has('me') && state.myPlayerId) mapped.add(state.myPlayerId);
+        scene.setSpeakingPlayers(mapped);
+      }
+      syncVoiceButtons();
+    },
+    onNotice: (msg, kind) => showToast(msg, kind, 2400),
+  });
+
   const announce = (text: string) => {
     const live = root.querySelector('#sr-live-region') as HTMLElement | null;
     if (live) live.textContent = text;
+  };
+
+  const ensureLeaveModal = (): HTMLElement => {
+    let modal = document.getElementById('leave-confirm-modal') as HTMLElement | null;
+    if (!modal) {
+      modal = document.createElement('div');
+      modal.id = 'leave-confirm-modal';
+      modal.className = 'modal-backdrop';
+      modal.hidden = true;
+      modal.innerHTML = `
+        <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="leave-modal-title">
+          <h2 id="leave-modal-title">Leave table?</h2>
+          <p class="stat-label" style="color:var(--ink-secondary);text-transform:none;letter-spacing:0;font-size:0.86rem;font-weight:400">You will leave this room and return home.</p>
+          <div style="display:flex;justify-content:flex-end;gap:0.5rem;margin-top:0.25rem">
+            <button id="btn-leave-cancel" class="btn btn-sm" type="button">Stay</button>
+            <button id="btn-leave-confirm" class="btn btn-sm btn-accent" type="button">Leave</button>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(modal);
+      modal.addEventListener('click', e => {
+        if (e.target === modal) closeLeaveModal();
+      });
+      modal.querySelector('#btn-leave-cancel')?.addEventListener('click', closeLeaveModal);
+      modal.querySelector('#btn-leave-confirm')?.addEventListener('click', () => {
+        const dest = pendingLeavePath || '/';
+        closeLeaveModal();
+        leaveAndGo(dest);
+      });
+    }
+    return modal;
+  };
+
+  const closeLeaveModal = () => {
+    pendingLeavePath = null;
+    const modal = document.getElementById('leave-confirm-modal');
+    if (modal) modal.hidden = true;
+  };
+
+  const requestLeave = (path: string) => {
+    if (!state || state.phase === 'ENDED' || state.isSpectator) {
+      leaveAndGo(path);
+      return;
+    }
+    pendingLeavePath = path;
+    const modal = ensureLeaveModal();
+    modal.hidden = false;
+    (modal.querySelector('#btn-leave-cancel') as HTMLButtonElement | null)?.focus();
   };
 
   const destroyScene = () => {
@@ -161,14 +254,16 @@ export function mountPlayPage(
 
   const showError = (kind: ErrorKind) => {
     if (disposed) return;
+    tabletopAudio.stopAmbience();
     destroyScene();
     mountedMode = 'error';
     root.innerHTML = '';
-    root.appendChild(renderErrorPage(kind, navigate));
+    root.appendChild(renderErrorPage(kind, navigate, roomCode));
   };
 
   const showNameGate = (requirePin = false, pinErr = '') => {
     if (disposed) return;
+    tabletopAudio.stopAmbience();
     destroyScene();
     pinNeeded = requirePin;
     mountedMode = 'name-gate';
@@ -183,11 +278,15 @@ export function mountPlayPage(
     main.className = 'home-minimal';
     main.innerHTML = `
       <form class="name-gate-card" id="name-gate-form" novalidate>
-        <h1 class="page-title" style="font-size:1.45rem">Table ${escapeHtml(roomCode)}</h1>
-        <div>
-          <label class="field-label" for="gate-name-input">Your name</label>
-          <input id="gate-name-input" class="text-input" type="text" maxlength="20" value="${escapeHtml(getPlayerName())}" placeholder="Enter your name" required autocomplete="nickname">
-        </div>
+        <h1 class="page-title" style="font-size:1.45rem">${isSpectating ? `Watch ${escapeHtml(roomCode)}` : `Table ${escapeHtml(roomCode)}`}</h1>
+        ${
+          isSpectating
+            ? ''
+            : `<div>
+                <label class="field-label" for="gate-name-input">Your name</label>
+                <input id="gate-name-input" class="text-input" type="text" maxlength="20" value="${escapeHtml(getPlayerName())}" placeholder="Enter your name" required autocomplete="nickname">
+              </div>`
+        }
         ${
           requirePin
             ? `<div>
@@ -197,37 +296,44 @@ export function mountPlayPage(
               </div>`
             : ''
         }
-        <div class="appearance-box">
-          <div class="char-preview-frame" id="gate-preview">${renderCharacterPreviewSvg({ shirtColor: chosenShirt, trouserColor: chosenTrouser })}</div>
-          <div style="display:flex;flex-direction:column;gap:0.6rem">
-            <div>
-              <span class="field-label">Shirt</span>
-              <div class="swatch-row" id="gate-shirts">
-                ${SHIRT_COLORS.map(
-                  c => `<button type="button" class="swatch-btn${c.hex === chosenShirt ? ' selected' : ''}" data-hex="${c.hex}" aria-label="Shirt ${c.label}" style="background:${c.hex}"></button>`
-                ).join('')}
-              </div>
-            </div>
-            <div>
-              <span class="field-label">Trousers</span>
-              <div class="swatch-row" id="gate-trousers">
-                ${TROUSER_COLORS.map(
-                  c => `<button type="button" class="swatch-btn${c.hex === chosenTrouser ? ' selected' : ''}" data-hex="${c.hex}" aria-label="Trousers ${c.label}" style="background:${c.hex}"></button>`
-                ).join('')}
-              </div>
-            </div>
-          </div>
-        </div>
-        <button type="submit" class="btn btn-primary">Enter table</button>
+        ${
+          isSpectating
+            ? ''
+            : `<div class="appearance-box">
+                <div class="char-preview-frame" id="gate-preview">${renderCharacterPreviewSvg({ shirtColor: chosenShirt, trouserColor: chosenTrouser })}</div>
+                <div style="display:flex;flex-direction:column;gap:0.6rem">
+                  <div>
+                    <span class="field-label">Shirt</span>
+                    <div class="swatch-row" id="gate-shirts">
+                      ${SHIRT_COLORS.map(
+                        c => `<button type="button" class="swatch-btn${c.hex === chosenShirt ? ' selected' : ''}" data-hex="${c.hex}" aria-label="Shirt ${c.label}" style="background:${c.hex}"></button>`
+                      ).join('')}
+                    </div>
+                  </div>
+                  <div>
+                    <span class="field-label">Trousers</span>
+                    <div class="swatch-row" id="gate-trousers">
+                      ${TROUSER_COLORS.map(
+                        c => `<button type="button" class="swatch-btn${c.hex === chosenTrouser ? ' selected' : ''}" data-hex="${c.hex}" aria-label="Trousers ${c.label}" style="background:${c.hex}"></button>`
+                      ).join('')}
+                    </div>
+                  </div>
+                </div>
+              </div>`
+        }
+        <button type="submit" class="btn btn-primary">${isSpectating ? 'Watch table' : 'Enter table'}</button>
       </form>
     `;
 
     const refreshPreview = () => {
       setAppearance({ shirtColor: chosenShirt, trouserColor: chosenTrouser });
-      (main.querySelector('#gate-preview') as HTMLElement).innerHTML = renderCharacterPreviewSvg({
-        shirtColor: chosenShirt,
-        trouserColor: chosenTrouser,
-      });
+      const prevEl = main.querySelector('#gate-preview') as HTMLElement | null;
+      if (prevEl) {
+        prevEl.innerHTML = renderCharacterPreviewSvg({
+          shirtColor: chosenShirt,
+          trouserColor: chosenTrouser,
+        });
+      }
     };
 
     main.querySelectorAll('#gate-shirts .swatch-btn').forEach(b => {
@@ -245,15 +351,19 @@ export function mountPlayPage(
       });
     });
 
-    const nameEl = main.querySelector('#gate-name-input') as HTMLInputElement;
+    const nameEl = main.querySelector('#gate-name-input') as HTMLInputElement | null;
     const pinEl = main.querySelector('#gate-pin-input') as HTMLInputElement | null;
     main.querySelector('#name-gate-form')?.addEventListener('submit', e => {
       e.preventDefault();
-      const val = nameEl.value.trim();
-      if (!val) {
-        showToast('Enter your name', 'error');
-        nameEl.focus();
-        return;
+      if (!isSpectating && nameEl) {
+        const val = nameEl.value.trim();
+        if (!val) {
+          showToast('Enter your name', 'error');
+          nameEl.focus();
+          return;
+        }
+        setPlayerName(val);
+        setAppearance({ shirtColor: chosenShirt, trouserColor: chosenTrouser });
       }
       if (requirePin && pinEl) {
         enteredPin = pinEl.value.trim();
@@ -263,16 +373,18 @@ export function mountPlayPage(
           return;
         }
       }
-      setPlayerName(val);
-      setAppearance({ shirtColor: chosenShirt, trouserColor: chosenTrouser });
       connect();
     });
 
     root.appendChild(main);
-    (nameEl.value ? pinEl || nameEl : nameEl).focus();
+    (nameEl && !nameEl.value ? nameEl : pinEl || nameEl)?.focus();
   };
 
   const onKeyDown = (ev: KeyboardEvent) => {
+    if (ev.key === 'Escape' && pendingLeavePath !== null) {
+      closeLeaveModal();
+      return;
+    }
     if (mountedMode !== 'game' || !state) return;
     const tag = (ev.target as HTMLElement | null)?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA') return;
@@ -289,6 +401,8 @@ export function mountPlayPage(
       });
       return;
     }
+
+    if (state.isSpectator) return;
 
     const idx = Number(ev.key) - 1;
     if (ev.key >= '1' && ev.key <= '5' && idx >= 0 && idx < DENOMINATIONS.length) {
@@ -309,11 +423,12 @@ export function mountPlayPage(
 
   const renderLobby = () => {
     if (!state) return;
+    tabletopAudio.stopAmbience();
     if (mountedMode !== 'lobby') {
       destroyScene();
       mountedMode = 'lobby';
       root.innerHTML = '';
-      root.appendChild(renderHeader('', path => leaveAndGo(path)));
+      root.appendChild(renderHeader('', path => requestLeave(path)));
 
       const main = document.createElement('main');
       main.className = 'page-wrap wide';
@@ -322,8 +437,8 @@ export function mountPlayPage(
     }
 
     const main = root.querySelector('#lobby-main') as HTMLElement;
-    const isHost = state.hostId === state.myPlayerId;
-    const me = state.players.find(p => p.id === state.myPlayerId);
+    const isHost = !state.isSpectator && state.hostId === state.myPlayerId;
+    const me = state.players.find(p => p.id === state!.myPlayerId);
     const myAppearance = me?.appearance ?? getAppearance();
     const inviteUrl = `${window.location.origin}/play/${state.code}`;
 
@@ -337,13 +452,15 @@ export function mountPlayPage(
     main.innerHTML = `
       <div class="lobby-hero-bar">
         <div class="lobby-hero-info">
-          <div class="lobby-kicker">${state.config.isPublic ? 'Public' : 'Private'}${state.config.hasPin ? ' · PIN' : ''}${state.config.isLocked ? ' · Locked' : ''} · ${TABLE_LAYOUT_LABELS[state.config.tableLayout]} · ${state.config.durationMinutes}m</div>
+          <div class="lobby-kicker">${state.config.isPublic ? 'Public' : 'Private'}${state.config.hasPin ? ' · PIN' : ''}${state.config.isLocked ? ' · Locked' : ''} · ${TABLE_LAYOUT_LABELS[state.config.tableLayout]} · ${state.config.durationMinutes}m${state.spectatorCount > 0 ? ` · ${state.spectatorCount} watching` : ''}</div>
           <h1 class="lobby-hero-title">${escapeHtml(state.config.roomName || `Table ${state.code}`)}</h1>
           <div class="lobby-code-actions">
             <span class="lobby-code tabular">${escapeHtml(state.code)}</span>
             <button id="btn-copy-code" class="btn btn-sm" type="button">Copy code</button>
             <button id="btn-copy-link" class="btn btn-sm" type="button">Copy link</button>
             ${isHost ? `<button id="btn-lock-room" class="btn btn-sm" type="button">${state.config.isLocked ? 'Unlock' : 'Lock'}</button>` : ''}
+            ${isHost ? `<button id="btn-rotate-code" class="btn btn-sm" type="button">New code</button>` : ''}
+            ${!state.isSpectator ? `<button id="btn-lobby-mic" class="btn btn-sm" type="button">Mic</button>` : ''}
             <button id="btn-leave-lobby" class="btn btn-sm" type="button">Leave</button>
           </div>
         </div>
@@ -352,9 +469,11 @@ export function mountPlayPage(
           <div class="qr-ticket">${cachedQrSvg}</div>
           <div class="lobby-start-slot">
             ${
-              isHost
-                ? '<button id="btn-start-match" class="btn btn-primary btn-lg" type="button">Start match</button>'
-                : '<span class="roster-tag">Waiting for host</span>'
+              state.isSpectator
+                ? '<span class="roster-tag">Watching</span>'
+                : isHost
+                  ? '<button id="btn-start-match" class="btn btn-primary btn-lg" type="button">Start match</button>'
+                  : '<span class="roster-tag">Waiting for host</span>'
             }
             <button id="btn-claim-host" class="btn btn-sm" type="button" hidden>Claim host</button>
           </div>
@@ -372,10 +491,11 @@ export function mountPlayPage(
               ${seatedPlayers
                 .map(
                   p => `
-                <div class="roster-item">
+                <div class="roster-item" data-roster-pid="${escapeHtml(p.id)}">
                   <div class="roster-person">
                     <span class="swatch-pair"><span style="background:${escapeHtml(p.appearance.shirtColor)}"></span><span style="background:${escapeHtml(p.appearance.trouserColor)}"></span></span>
                     <span style="font-weight:600;font-size:0.9rem">${escapeHtml(p.name)}</span>
+                    <span class="voice-dot" hidden title="Voice"></span>
                   </div>
                   <div style="display:flex;gap:0.35rem;align-items:center">
                     ${p.isHost ? '<span class="roster-tag host">Host</span>' : ''}
@@ -389,30 +509,34 @@ export function mountPlayPage(
             </div>
           </div>
 
-          <div class="panel-box">
-            <h2>Character</h2>
-            <div class="appearance-box">
-              <div class="char-preview-frame">${renderCharacterPreviewSvg(myAppearance)}</div>
-              <div style="display:flex;flex-direction:column;gap:0.65rem">
-                <div>
-                  <span class="field-label">Shirt</span>
-                  <div class="swatch-row" id="lobby-shirt-swatches">
-                    ${SHIRT_COLORS.map(
-                      c => `<button type="button" class="swatch-btn${c.hex.toUpperCase() === myAppearance.shirtColor.toUpperCase() ? ' selected' : ''}" data-hex="${c.hex}" aria-label="Shirt ${c.label}" style="background:${c.hex}"></button>`
-                    ).join('')}
+          ${
+            state.isSpectator
+              ? ''
+              : `<div class="panel-box">
+                  <h2>Character</h2>
+                  <div class="appearance-box">
+                    <div class="char-preview-frame">${renderCharacterPreviewSvg(myAppearance)}</div>
+                    <div style="display:flex;flex-direction:column;gap:0.65rem">
+                      <div>
+                        <span class="field-label">Shirt</span>
+                        <div class="swatch-row" id="lobby-shirt-swatches">
+                          ${SHIRT_COLORS.map(
+                            c => `<button type="button" class="swatch-btn${c.hex.toUpperCase() === myAppearance.shirtColor.toUpperCase() ? ' selected' : ''}" data-hex="${c.hex}" aria-label="Shirt ${c.label}" style="background:${c.hex}"></button>`
+                          ).join('')}
+                        </div>
+                      </div>
+                      <div>
+                        <span class="field-label">Trousers</span>
+                        <div class="swatch-row" id="lobby-trouser-swatches">
+                          ${TROUSER_COLORS.map(
+                            c => `<button type="button" class="swatch-btn${c.hex.toUpperCase() === myAppearance.trouserColor.toUpperCase() ? ' selected' : ''}" data-hex="${c.hex}" aria-label="Trousers ${c.label}" style="background:${c.hex}"></button>`
+                          ).join('')}
+                        </div>
+                      </div>
+                    </div>
                   </div>
-                </div>
-                <div>
-                  <span class="field-label">Trousers</span>
-                  <div class="swatch-row" id="lobby-trouser-swatches">
-                    ${TROUSER_COLORS.map(
-                      c => `<button type="button" class="swatch-btn${c.hex.toUpperCase() === myAppearance.trouserColor.toUpperCase() ? ' selected' : ''}" data-hex="${c.hex}" aria-label="Trousers ${c.label}" style="background:${c.hex}"></button>`
-                    ).join('')}
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
+                </div>`
+          }
         </div>
 
         <div class="lobby-col">
@@ -473,8 +597,7 @@ export function mountPlayPage(
       </div>
     `;
 
-    // Leaving redirects strictly to Home ('/')
-    main.querySelector('#btn-leave-lobby')?.addEventListener('click', () => leaveAndGo('/'));
+    main.querySelector('#btn-leave-lobby')?.addEventListener('click', () => requestLeave('/'));
     main.querySelector('#btn-copy-code')?.addEventListener('click', async () => {
       if (await copyToClipboard(state!.code)) showToast('Copied', 'ok', 1400);
     });
@@ -484,10 +607,17 @@ export function mountPlayPage(
     main.querySelector('#btn-lock-room')?.addEventListener('click', () => {
       send({ type: 'room:config', config: { isLocked: !state!.config.isLocked } });
     });
+    main.querySelector('#btn-rotate-code')?.addEventListener('click', () => {
+      send({ type: 'room:rotate-code' });
+    });
+    main.querySelector('#btn-lobby-mic')?.addEventListener('click', () => {
+      voice.toggleMic();
+    });
     main.querySelector('#btn-start-match')?.addEventListener('click', () => {
-      tabletopAudio.unlock();
+      tabletopAudio.enableAmbience();
       send({ type: 'match:start' });
     });
+    syncVoiceButtons();
 
     main.querySelectorAll('[data-kick-id]').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -549,7 +679,7 @@ export function mountPlayPage(
         <div id="sr-live-region" class="sr-only" aria-live="polite" aria-atomic="true"></div>
         <header class="game-header">
           <div class="gh-left">
-            <div class="stat-inline">
+            <div class="stat-inline" id="hud-bal-wrap">
               <span class="stat-label">Bal</span>
               <span id="hud-balance" class="stat-value tabular">₹0</span>
             </div>
@@ -557,6 +687,7 @@ export function mountPlayPage(
               <span class="stat-label">Debt</span>
               <span id="hud-debt" class="stat-value debt tabular">₹0</span>
             </div>
+            <span id="hud-spectator-tag" class="roster-tag" hidden>Watching</span>
           </div>
 
           <div class="gh-center">
@@ -567,30 +698,31 @@ export function mountPlayPage(
           </div>
 
           <div class="gh-right">
+            <button id="btn-voice-toggle" class="btn btn-sm" type="button">Mic</button>
             <button id="btn-rolls-toggle" class="btn btn-sm" type="button">Rolls</button>
             <button id="btn-audio-toggle" class="btn btn-sm" type="button">Audio</button>
             <button id="btn-leave-game" class="btn btn-sm" type="button">Leave</button>
           </div>
         </header>
 
-        <div class="audio-pop" id="audio-popover" hidden>
-          <div class="audio-row">
-            <span>Ambience</span>
-            <button id="btn-amb-mute" class="btn btn-sm" type="button">On</button>
-          </div>
-          <input id="range-amb-vol" type="range" min="0" max="1" step="0.05" aria-label="Ambience volume">
-          <div class="audio-row">
-            <span>Effects</span>
-            <button id="btn-sfx-mute" class="btn btn-sm" type="button">On</button>
-          </div>
-        </div>
-
-        <div class="rolls-drawer" id="rolls-drawer" hidden></div>
-
         <div class="scene-stage" id="scene-stage">
           <canvas id="tabletop-canvas" aria-label="Dice table"></canvas>
           <div class="stage-overlay" id="stage-labels"></div>
           <div id="payout-banner" class="payout-banner" hidden></div>
+
+          <div class="audio-pop" id="audio-popover" hidden>
+            <div class="audio-row">
+              <span>Ambience</span>
+              <button id="btn-amb-mute" class="btn btn-sm" type="button">On</button>
+            </div>
+            <input id="range-amb-vol" type="range" min="0" max="1" step="0.05" aria-label="Ambience volume">
+            <div class="audio-row">
+              <span>Effects</span>
+              <button id="btn-sfx-mute" class="btn btn-sm" type="button">On</button>
+            </div>
+          </div>
+
+          <div class="rolls-drawer" id="rolls-drawer" hidden></div>
 
           <div id="reaction-strip" class="reaction-strip" hidden>
             ${REACTIONS.map(
@@ -612,7 +744,7 @@ export function mountPlayPage(
           <div id="scoreboard-wrap" class="scoreboard-wrap" hidden></div>
         </div>
 
-        <footer class="betting-dock" aria-label="Notes">
+        <footer class="betting-dock" id="betting-dock" aria-label="Notes">
           <div class="denom-bar" role="radiogroup" aria-label="Note denominations">
             ${DENOMINATIONS.map(
               d => `
@@ -648,8 +780,10 @@ export function mountPlayPage(
       </div>
     `;
 
-    // Leave always returns to Home ('/')
-    root.querySelector('#btn-leave-game')?.addEventListener('click', () => leaveAndGo('/'));
+    root.querySelector('#btn-leave-game')?.addEventListener('click', () => requestLeave('/'));
+    root.querySelector('#btn-voice-toggle')?.addEventListener('click', () => {
+      voice.toggleMic();
+    });
 
     root.querySelector('#btn-rolls-toggle')?.addEventListener('click', () => {
       rollsOpen = !rollsOpen;
@@ -659,7 +793,8 @@ export function mountPlayPage(
     });
 
     root.querySelector('#btn-audio-toggle')?.addEventListener('click', () => {
-      tabletopAudio.unlock();
+      if (state && state.phase !== 'ENDED') tabletopAudio.enableAmbience();
+      else tabletopAudio.unlock();
       audioOpen = !audioOpen;
       rollsOpen = false;
       (root.querySelector('#rolls-drawer') as HTMLElement).hidden = true;
@@ -791,14 +926,23 @@ export function mountPlayPage(
     const rows = state.history
       .slice(-12)
       .reverse()
-      .map(
-        r => `
+      .map(r => {
+        const status = verifiedRounds.get(r.round);
+        let rightCell = `<span class="stat-label">${r.allUnique ? 'Unique' : 'Fair'}</span>`;
+        if (status === 'ok') {
+          rightCell = `<span class="verify-ok">Verified</span>`;
+        } else if (status === 'fail') {
+          rightCell = `<span class="verify-fail">Mismatch</span>`;
+        } else if (r.commitHash && r.revealedSeed) {
+          rightCell = `<button type="button" class="btn btn-verify" data-verify-round="${r.round}">Verify</button>`;
+        }
+        return `
         <div class="roll-row">
           <span class="tabular"><strong>R${r.round}</strong></span>
           <span class="tabular">${r.results.join(' · ')}</span>
-          <span class="stat-label">${r.allUnique ? 'Unique' : 'Fair'}</span>
-        </div>`
-      )
+          ${rightCell}
+        </div>`;
+      })
       .join('');
 
     el.innerHTML = `
@@ -812,6 +956,21 @@ export function mountPlayPage(
     el.querySelector('#btn-rolls-close')?.addEventListener('click', () => {
       rollsOpen = false;
       el.hidden = true;
+    });
+    el.querySelectorAll('[data-verify-round]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const rNum = Number((btn as HTMLElement).dataset.verifyRound);
+        const entry = state?.history.find(h => h.round === rNum);
+        if (!entry?.commitHash || !entry.revealedSeed) return;
+        const hash = await sha256Hex(entry.revealedSeed);
+        const dice = await rollDiceFromSeed(entry.revealedSeed);
+        const ok =
+          hash === entry.commitHash &&
+          dice.length === entry.results.length &&
+          dice.every((v, i) => v === entry.results[i]);
+        verifiedRounds.set(rNum, ok ? 'ok' : 'fail');
+        renderRollsDrawer();
+      });
     });
   };
 
@@ -852,12 +1011,35 @@ export function mountPlayPage(
   const syncGameUi = () => {
     if (!state || mountedMode !== 'game') return;
     const fin = state.myFinance;
-    const isBetting = state.phase === 'BETTING';
+    const isBetting = !state.isSpectator && state.phase === 'BETTING';
+
+    // Ambient sound runs strictly during active match phases and stops on ENDED
+    const matchKey = `${state.code}:${state.matchStartedAt ?? 0}`;
+    if (state.phase === 'ENDED') {
+      tabletopAudio.stopAmbience();
+      lastAmbienceMatchKey = '';
+    } else if (matchKey !== lastAmbienceMatchKey) {
+      lastAmbienceMatchKey = matchKey;
+      tabletopAudio.enableAmbience();
+    }
+
+    const balWrap = root.querySelector('#hud-bal-wrap') as HTMLElement;
+    const debtWrap = root.querySelector('#hud-debt-wrap') as HTMLElement;
+    const specTag = root.querySelector('#hud-spectator-tag') as HTMLElement;
+    const dock = root.querySelector('#betting-dock') as HTMLElement;
+    const voiceBtn = root.querySelector('#btn-voice-toggle') as HTMLElement;
+    balWrap.hidden = state.isSpectator;
+    specTag.hidden = !state.isSpectator;
+    if (state.isSpectator) {
+      specTag.textContent = state.spectatorCount > 1 ? `Watching (${state.spectatorCount})` : 'Watching';
+    }
+    dock.hidden = state.isSpectator;
+    voiceBtn.hidden = state.isSpectator;
 
     (root.querySelector('#hud-balance') as HTMLElement).textContent = formatRupees(fin.balance);
-    const debtWrap = root.querySelector('#hud-debt-wrap') as HTMLElement;
-    debtWrap.hidden = fin.debt <= 0;
+    debtWrap.hidden = state.isSpectator || fin.debt <= 0;
     (root.querySelector('#hud-debt') as HTMLElement).textContent = formatRupees(fin.debt);
+    syncVoiceButtons();
 
     const tag = root.querySelector('#hud-state-tag') as HTMLElement;
     tag.textContent = state.isFinalRound && isBetting ? 'Final' : PHASE_LABELS[state.phase] || state.phase;
@@ -1020,12 +1202,27 @@ export function mountPlayPage(
           </table>
         </div>
 
-        <div style="display:flex;justify-content:flex-end;gap:0.55rem;margin-top:1.1rem;flex-wrap:wrap">
-          <button id="btn-sb-png" class="btn btn-sm" type="button">Save PNG</button>
-          <button id="btn-sb-home" class="btn btn-sm" type="button">Home</button>
-          <button id="btn-sb-rematch" class="btn btn-primary btn-sm" type="button" ${isHost ? '' : 'disabled'}>
-            ${isHost ? 'Play again' : 'Host rematch'}
-          </button>
+        <div class="sb-footer-row">
+          <div id="sb-rematch-status" class="stat-label tabular"></div>
+          <div class="sb-actions">
+            <button id="btn-sb-png" class="btn btn-sm" type="button">Save PNG</button>
+            <button id="btn-sb-home" class="btn btn-sm" type="button">Home</button>
+            ${
+              state.isSpectator
+                ? ''
+                : (() => {
+                    const votes = state!.rematchVoteIds ?? [];
+                    const connectedCount = state!.players.filter(p => p.connected && !p.left).length;
+                    const voted = votes.includes(state!.myPlayerId);
+                    return `<button id="btn-sb-vote" class="btn btn-sm${voted ? ' btn-voice-on' : ''}" type="button">${voted ? 'Ready ✓' : 'Rematch vote'} ${votes.length}/${connectedCount}</button>`;
+                  })()
+            }
+            ${
+              isHost && !state.isSpectator
+                ? '<button id="btn-sb-rematch" class="btn btn-primary btn-sm" type="button">Play again</button>'
+                : ''
+            }
+          </div>
         </div>
       </div>
     `;
@@ -1036,6 +1233,11 @@ export function mountPlayPage(
       }
     });
     wrap.querySelector('#btn-sb-home')?.addEventListener('click', () => leaveAndGo('/'));
+    wrap.querySelector('#btn-sb-vote')?.addEventListener('click', () => {
+      if (!state) return;
+      const voted = (state.rematchVoteIds ?? []).includes(state.myPlayerId);
+      send({ type: 'rematch:vote', ready: !voted });
+    });
     wrap.querySelector('#btn-sb-rematch')?.addEventListener('click', () => send({ type: 'match:rematch' }));
   };
 
@@ -1054,6 +1256,13 @@ export function mountPlayPage(
               ? `${Math.max(0, Math.ceil((state.phaseEndsAt - now) / 1000))}s`
               : '--';
         }
+        const rmEl = root.querySelector('#sb-rematch-status') as HTMLElement | null;
+        if (rmEl) {
+          rmEl.textContent =
+            state.phase === 'ENDED' && state.rematchEndsAt !== null
+              ? `Next match in ${Math.max(0, Math.ceil((state.rematchEndsAt - now) / 1000))}s`
+              : '';
+        }
       }
       clockRaf = requestAnimationFrame(loop);
     };
@@ -1063,7 +1272,13 @@ export function mountPlayPage(
   const applySnapshot = (snapshot: RoomSnapshot) => {
     state = snapshot;
     clockOffsetMs = snapshot.serverNow - Date.now();
+    isSpectating = Boolean(snapshot.isSpectator);
+    voice.setIdentity(snapshot.myPlayerId || '');
+    if (Array.isArray(snapshot.voiceStates)) {
+      voice.updateRoster(snapshot.voiceStates);
+    }
     if (snapshot.phase === 'LOBBY') {
+      verifiedRounds.clear();
       renderLobby();
     } else {
       ensureGameShell();
@@ -1095,7 +1310,7 @@ export function mountPlayPage(
     }
 
     const playerName = getPlayerName();
-    if (!playerName || (pinNeeded && !enteredPin)) {
+    if ((!isSpectating && !playerName) || (pinNeeded && !enteredPin)) {
       showNameGate(pinNeeded);
       return;
     }
@@ -1109,10 +1324,11 @@ export function mountPlayPage(
       socket.send(
         JSON.stringify({
           type: 'auth',
-          name: getPlayerName(),
+          name: isSpectating ? undefined : getPlayerName(),
           sessionToken,
           pin: enteredPin || undefined,
-          appearance: getAppearance(),
+          spectate: isSpectating || undefined,
+          appearance: isSpectating ? undefined : getAppearance(),
         })
       );
       pingTimer = window.setInterval(() => {
@@ -1161,12 +1377,30 @@ export function mountPlayPage(
         syncGameUi();
         return;
       }
+      if (msg.type === 'room:rotated' && typeof msg.code === 'string') {
+        intentionalClose = true;
+        showToast(`New code: ${msg.code}`, 'info', 2200);
+        navigate(`/play/${msg.code}${isSpectating ? '?watch=1' : ''}`, true);
+        return;
+      }
+      if (msg.type === 'voice:roster' && Array.isArray(msg.voiceStates)) {
+        voice.updateRoster(msg.voiceStates as VoicePeerState[]);
+        return;
+      }
+      if (msg.type === 'rtc:signal' && typeof msg.fromPlayerId === 'string') {
+        voice.handleSignal(
+          msg.fromPlayerId,
+          msg.signal as { sdp?: RTCSessionDescriptionInit; candidate?: RTCIceCandidateInit | null }
+        );
+        return;
+      }
       if (msg.type === 'roster:update' && state) {
         clockOffsetMs = Number(msg.serverNow) - Date.now();
         state.hostId = String(msg.hostId);
         state.hostCanBeClaimedAt = (msg.hostCanBeClaimedAt as number | null) ?? null;
         state.players = msg.players as RoomSnapshot['players'];
         state.readyPlayerIds = msg.readyPlayerIds as string[];
+        if (typeof msg.spectatorCount === 'number') state.spectatorCount = msg.spectatorCount;
         if (state.phase === 'LOBBY') renderLobby();
         else syncGameUi();
         return;
@@ -1241,6 +1475,9 @@ export function mountPlayPage(
 
   const leaveAndGo = (path: string) => {
     intentionalClose = true;
+    closeLeaveModal();
+    voice.leave(true);
+    tabletopAudio.stopAmbience();
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'room:leave' }));
     }
@@ -1254,7 +1491,11 @@ export function mountPlayPage(
     cleanup: () => {
       disposed = true;
       intentionalClose = true;
+      closeLeaveModal();
+      document.getElementById('leave-confirm-modal')?.remove();
       window.removeEventListener('keydown', onKeyDown);
+      voice.dispose();
+      tabletopAudio.dispose();
       if (pingTimer !== null) clearInterval(pingTimer);
       if (reconnectTimer !== null) clearTimeout(reconnectTimer);
       if (ws) {

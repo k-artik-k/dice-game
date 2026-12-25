@@ -6,6 +6,29 @@ import type { Env, RoomConfig } from './types.ts';
 export { GameRoom, RoomDirectory };
 
 const MAX_CREATE_ATTEMPTS = 6;
+const CREATE_WINDOW_MS = 60_000;
+const CREATE_LIMIT_PER_IP = 12;
+const createRateMap = new Map<string, number[]>();
+
+function checkCreateRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const cutoff = now - CREATE_WINDOW_MS;
+  const recent = (createRateMap.get(ip) ?? []).filter(t => t > cutoff);
+  if (recent.length >= CREATE_LIMIT_PER_IP) {
+    createRateMap.set(ip, recent);
+    return false;
+  }
+  recent.push(now);
+  createRateMap.set(ip, recent);
+  if (createRateMap.size > 500) {
+    for (const [k, ts] of createRateMap.entries()) {
+      const kept = ts.filter(t => t > cutoff);
+      if (kept.length === 0) createRateMap.delete(k);
+      else createRateMap.set(k, kept);
+    }
+  }
+  return true;
+}
 
 const APP_ROUTE_PATTERNS = [
   /^\/$/,
@@ -34,6 +57,10 @@ export default {
 
       // Create a new room
       if (pathname === '/api/rooms' && request.method === 'POST') {
+        const ip = request.headers.get('CF-Connecting-IP') || 'local';
+        if (!checkCreateRateLimit(ip)) {
+          return Response.json({ error: 'Too many rooms created. Please wait a minute.' }, { status: 429 });
+        }
         let body: { config?: Partial<RoomConfig> & { pin?: string }; hostToken?: string } | null = null;
         try {
           body = (await request.json()) as { config?: Partial<RoomConfig> & { pin?: string }; hostToken?: string } | null;

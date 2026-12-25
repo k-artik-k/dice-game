@@ -49,17 +49,28 @@ export function renderRoomsPage(navigate: (path: string) => void): HTMLElement {
           const layoutName = TABLE_LAYOUT_LABELS[r.tableLayout] ?? 'Classic';
           const status = r.phase === 'LOBBY' ? 'Lobby' : 'Live';
           const full = r.playerCount >= r.maxPlayers;
+          const badges = [
+            r.isLocked ? '<span class="roster-tag">Locked</span>' : '',
+            r.hasPin ? '<span class="roster-tag">PIN</span>' : '',
+          ]
+            .filter(Boolean)
+            .join(' ');
+          const actionBtn =
+            full || r.isLocked
+              ? `<button class="btn btn-sm" data-watch-code="${escapeHtml(r.code)}" type="button">Watch</button>`
+              : `<button class="btn btn-sm btn-primary" data-join-code="${escapeHtml(r.code)}" type="button">Join</button>`;
           return `
             <div class="room-row">
               <div>
-                <div class="room-row-title">${escapeHtml(r.roomName || r.code)}</div>
+                <div class="room-row-title" style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap">
+                  <span>${escapeHtml(r.roomName || r.code)}</span>
+                  ${badges}
+                </div>
                 <div class="room-row-meta tabular">${escapeHtml(r.code)} · ${layoutName} · ${status}</div>
               </div>
               <div class="room-row-meta tabular">${r.durationMinutes}m · ${formatRupees(r.startingCoins)}</div>
               <div class="room-row-meta tabular">${r.playerCount}/${r.maxPlayers}</div>
-              <button class="btn btn-sm${full ? '' : ' btn-primary'}" data-join-code="${escapeHtml(r.code)}" ${full ? 'disabled' : ''}>
-                ${full ? 'Full' : 'Join'}
-              </button>
+              ${actionBtn}
             </div>
           `;
         })
@@ -69,6 +80,12 @@ export function renderRoomsPage(navigate: (path: string) => void): HTMLElement {
         btn.addEventListener('click', () => {
           const code = (btn as HTMLElement).dataset.joinCode;
           if (code) navigate(`/play/${code}`);
+        });
+      });
+      container.querySelectorAll('[data-watch-code]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const code = (btn as HTMLElement).dataset.watchCode;
+          if (code) navigate(`/play/${code}?watch=1`);
         });
       });
     } catch {

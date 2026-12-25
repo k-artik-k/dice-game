@@ -223,6 +223,8 @@ export interface StoredRoom {
   isFinalRound: boolean;
   emptyRounds: number;
   endReason: 'time' | 'empty' | null;
+  rematchVoteIds: string[];
+  rematchEndsAt: number | null;
   players: Record<string, PlayerState>;
   bets: Record<string, BetMap>;
   notes: Record<string, WagerNote[]>;
@@ -254,6 +256,11 @@ export interface RoomSnapshot {
   rollStartedAt: number | null;
   isFinalRound: boolean;
   endReason: 'time' | 'empty' | null;
+  isSpectator: boolean;
+  spectatorCount: number;
+  voiceStates: Array<{ playerId: string; active: boolean; muted: boolean }>;
+  rematchVoteIds: string[];
+  rematchEndsAt: number | null;
   players: PublicPlayer[];
   readyPlayerIds: string[];
   myPlayerId: string;
@@ -294,6 +301,8 @@ export interface PublicRoomListing {
   durationMinutes: number;
   startingCoins: number;
   tableLayout: TableLayout;
+  isLocked: boolean;
+  hasPin: boolean;
   createdAt: number;
 }
 
@@ -304,12 +313,21 @@ export interface Env {
 }
 
 export type ClientMessage =
-  | { type: 'auth'; name?: string; sessionToken?: string; pin?: string; appearance?: Partial<PlayerAppearance> }
+  | {
+      type: 'auth';
+      name?: string;
+      sessionToken?: string;
+      pin?: string;
+      spectate?: boolean;
+      appearance?: Partial<PlayerAppearance>;
+    }
   | { type: 'appearance:update'; appearance: Partial<PlayerAppearance> }
   | { type: 'room:config'; config: Partial<RoomConfig> & { pin?: string } }
+  | { type: 'room:rotate-code' }
   | { type: 'player:kick'; playerId: string }
   | { type: 'match:start' }
   | { type: 'match:rematch' }
+  | { type: 'rematch:vote'; ready: boolean }
   | { type: 'host:claim' }
   | { type: 'room:leave' }
   | { type: 'bet:place'; number: number; denomination: number }
@@ -320,9 +338,18 @@ export type ClientMessage =
   | { type: 'credit:request'; amount: number; requestId: string }
   | { type: 'round:ready'; ready: boolean }
   | { type: 'reaction:send'; reaction: ReactionType }
-  | { type: 'chat:send'; text: string };
+  | { type: 'chat:send'; text: string }
+  | { type: 'voice:state'; active: boolean; muted: boolean }
+  | {
+      type: 'rtc:signal';
+      toPlayerId: string;
+      signal: { sdp?: { type: string; sdp: string }; candidate?: Record<string, unknown> | null };
+    };
 
 export interface WsAttachment {
   playerId: string;
   tokenHash: string;
+  isSpectator?: boolean;
+  voiceActive?: boolean;
+  voiceMuted?: boolean;
 }

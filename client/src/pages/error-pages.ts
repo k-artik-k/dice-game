@@ -122,8 +122,22 @@ const ERRORS: Record<ErrorKind, ErrorCopy> = {
   },
 };
 
-export function renderErrorPage(kind: ErrorKind, navigate: (path: string) => void): HTMLElement {
-  const data = ERRORS[kind] || ERRORS['404'];
+export function renderErrorPage(
+  kind: ErrorKind,
+  navigate: (path: string) => void,
+  roomCode?: string
+): HTMLElement {
+  const base = ERRORS[kind] || ERRORS['404'];
+  const data =
+    kind === 'full' && roomCode
+      ? {
+          ...base,
+          primaryLabel: 'Watch table',
+          primaryHref: `/play/${roomCode}?watch=1`,
+          secondaryLabel: 'Browse rooms',
+          secondaryHref: '/rooms',
+        }
+      : base;
   const root = document.createElement('div');
   root.appendChild(renderHeader('', navigate));
 

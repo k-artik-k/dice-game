@@ -106,6 +106,8 @@ export class TabletopScene {
   private diceSlots: Array<{ x: number; z: number; yaw: number }> = [];
   private rollSeed = 1;
   private rollStartedAt: number | null = null;
+  private payoutSettleStart = 0;
+  private speakingIds = new Set<string>();
   private phase: GamePhase = 'BETTING';
 
   private playersData: PublicPlayer[] = [];
@@ -486,6 +488,7 @@ export class TabletopScene {
       this.diceSlots = getDiceLandingSlots(this.layout, this.rollSeed);
     }
 
+    const prevPhase = this.phase;
     this.playersData = params.players;
     this.myPlayerId = params.myPlayerId;
     this.phase = params.phase;
@@ -496,7 +499,9 @@ export class TabletopScene {
     if (params.diceResults && params.diceResults.length === 6) {
       this.diceTargets = [...params.diceResults];
     }
-    if (params.phase !== 'ROLLING' && params.phase !== 'LOCKED') {
+    if (params.phase === 'PAYOUT' && prevPhase !== 'PAYOUT') {
+      this.payoutSettleStart = performance.now();
+    } else if (params.phase !== 'ROLLING' && params.phase !== 'LOCKED' && params.phase !== 'PAYOUT') {
       this.positionDiceResting();
     }
 
@@ -509,6 +514,10 @@ export class TabletopScene {
       this.syncLiveTableNotes(params.tableNotes);
     }
     this.updateHighlightVisibility();
+  }
+
+  public setSpeakingPlayers(ids: Set<string>): void {
+    this.speakingIds = ids;
   }
 
   public flashCellConfirm(number: DieValue): void {
@@ -774,8 +783,31 @@ export class TabletopScene {
   // ── Dice Throw Animation inside Central Pit ──────────────
 
   private updateDice(nowPerf: number): void {
-    if (this.phase !== 'LOCKED' && this.phase !== 'ROLLING') return;
     const pit = getDicePitBounds(this.layout);
+
+    if (this.phase === 'PAYOUT') {
+      const settleElapsed = nowPerf - this.payoutSettleStart;
+      if (settleElapsed < 420 && this.payoutSettleStart > 0) {
+        const u = Math.min(1, settleElapsed / 420);
+        const ease = 1 - Math.pow(1 - u, 3);
+        this.diceMeshes.forEach((die, idx) => {
+          const slot = this.diceSlots[idx];
+          const targetRot = DIE_UP_ROTATIONS[this.diceTargets[idx] ?? 1];
+          const hop = Math.sin(u * Math.PI) * 0.14 * (1 - u);
+          die.position.set(slot.x, BOARD_SPEC.sheetTopY + DIE_SIZE / 2 + hop, slot.z);
+          die.rotation.set(
+            targetRot[0] + (1 - ease) * 0.9,
+            targetRot[1] + slot.yaw + (1 - ease) * 0.7,
+            targetRot[2]
+          );
+        });
+      } else {
+        this.positionDiceResting();
+      }
+      return;
+    }
+
+    if (this.phase !== 'LOCKED' && this.phase !== 'ROLLING') return;
 
     if (this.phase === 'LOCKED') {
       // Cluster slightly and rattle gently before the throw
@@ -792,38 +824,25 @@ export class TabletopScene {
       return;
     }
 
+    // Anti-spoiler tumble: spins unpredictably until PAYOUT reveals authoritative faces
     const elapsed = Math.max(0, Date.now() + this.clockOffsetMs - (this.rollStartedAt || Date.now()));
     const originX = pit.centerX;
     const originZ = pit.centerZ;
 
     this.diceMeshes.forEach((die, idx) => {
       const slot = this.diceSlots[idx];
-      const targetRot = DIE_UP_ROTATIONS[this.diceTargets[idx] ?? 1];
-      const startAt = idx * 140;
-      const landAt = startAt + 1150;
-
-      if (elapsed >= landAt) {
-        die.position.set(slot.x, BOARD_SPEC.sheetTopY + DIE_SIZE / 2, slot.z);
-        die.rotation.set(targetRot[0], targetRot[1] + slot.yaw, targetRot[2]);
-        return;
-      }
-
-      if (elapsed < startAt) {
-        die.position.set(originX + (idx - 2.5) * 0.05, BOARD_SPEC.sheetTopY + DIE_SIZE / 2 + 0.02, originZ);
-        return;
-      }
-
-      const u = Math.min(1, (elapsed - startAt) / (landAt - startAt));
-      const easeOut = 1 - Math.pow(1 - u, 3);
-      // Bounce height arc (two decaying bounces)
-      const hop = Math.abs(Math.sin(u * Math.PI * 2.5)) * Math.pow(1 - u, 1.35) * 0.65;
+      const u = Math.min(1, elapsed / 2400);
+      const easeOut = 1 - Math.pow(1 - u, 2.2);
+      const wobble = Math.sin(nowPerf * 0.014 + idx * 1.9) * (1 - easeOut) * 0.16;
+      const hop = Math.abs(Math.sin(u * Math.PI * 3.5 + idx * 0.5)) * Math.max(0.06, 1 - u) * 0.62;
       die.position.set(
-        originX + (slot.x - originX) * easeOut,
+        originX + (slot.x - originX) * easeOut + wobble,
         BOARD_SPEC.sheetTopY + DIE_SIZE / 2 + hop,
-        originZ + (slot.z - originZ) * easeOut
+        originZ + (slot.z - originZ) * easeOut + wobble * 0.6
       );
-      const spin = (1 - easeOut) * Math.PI * 4.5;
-      die.rotation.set(targetRot[0] + spin, targetRot[1] + slot.yaw + spin * 0.6, targetRot[2] + spin * 0.3);
+      die.rotation.x += 0.18 + idx * 0.015;
+      die.rotation.y += 0.14 + idx * 0.012;
+      die.rotation.z += 0.09;
     });
   }
 
@@ -983,8 +1002,9 @@ export class TabletopScene {
       const px = Math.max(52, Math.min(w - 52, (vec.x * 0.5 + 0.5) * w));
       const py = Math.max(24, Math.min(h - 10, (-vec.y * 0.5 + 0.5) * h));
 
+      const speaking = this.speakingIds.has(p.id);
       nodes.nameEl.textContent = p.name;
-      nodes.nameEl.className = `player-label${p.id === this.myPlayerId ? ' me' : ''}${p.connected ? '' : ' offline'}`;
+      nodes.nameEl.className = `player-label${p.id === this.myPlayerId ? ' me' : ''}${p.connected ? '' : ' offline'}${speaking ? ' speaking' : ''}`;
       nodes.nameEl.style.left = `${px}px`;
       nodes.nameEl.style.top = `${py}px`;
 

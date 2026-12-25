@@ -24,6 +24,7 @@ import {
   countDice,
   createWagerNote,
   generateRoundSeed,
+  generateRoomCode,
   isAllUnique,
   isValidCreditAmount,
   isValidDenomination,
@@ -51,6 +52,7 @@ export class GameRoom extends DurableObject<Env> {
   private room: StoredRoom | null = null;
   private loaded = false;
   private rateBuckets = new Map<string, { count: number; resetAt: number }>();
+  private signalBuckets = new Map<string, { count: number; resetAt: number }>();
   private lastAppearanceAt = new Map<string, number>();
   private lastConfigAt = 0;
 
@@ -96,6 +98,8 @@ export class GameRoom extends DurableObject<Env> {
           durationMinutes: room.config.durationMinutes,
           startingCoins: room.config.startingCoins,
           tableLayout: room.config.tableLayout,
+          isLocked: room.config.isLocked,
+          hasPin: room.config.hasPin,
           createdAt: room.createdAt,
         }),
       });
@@ -143,25 +147,34 @@ export class GameRoom extends DurableObject<Env> {
         code?: string;
         config?: Partial<RoomConfig> & { pin?: string };
         hostToken?: string;
+        hostTokenHash?: string;
+        pinHash?: string | null;
+        kickedTokenHashes?: string[];
       };
       const code = normalizeRoomCode(body.code);
+      const hasDirectHash = typeof body.hostTokenHash === 'string' && /^[a-f0-9]{64}$/.test(body.hostTokenHash);
       const hostToken = body.hostToken;
-      if (!code || !hostToken || typeof hostToken !== 'string' || hostToken.trim().length < 16) {
+      if (!code || (!hasDirectHash && (!hostToken || typeof hostToken !== 'string' || hostToken.trim().length < 16))) {
         return Response.json({ error: 'INVALID_INIT' }, { status: 400 });
       }
 
       const now = Date.now();
-      const rawPin = sanitizePin(body.config?.pin);
-      const pinHash = rawPin ? await sha256Hex(rawPin) : null;
+      let pinHash: string | null = null;
+      if (body.pinHash !== undefined) {
+        pinHash = typeof body.pinHash === 'string' && /^[a-f0-9]{64}$/.test(body.pinHash) ? body.pinHash : null;
+      } else {
+        const rawPin = sanitizePin(body.config?.pin);
+        pinHash = rawPin ? await sha256Hex(rawPin) : null;
+      }
       const config = sanitizeConfig({ ...body.config, hasPin: Boolean(pinHash) });
-      const hostTokenHash = await sha256Hex(hostToken.trim().slice(0, 128));
+      const hostTokenHash = hasDirectHash ? body.hostTokenHash! : await sha256Hex(hostToken!.trim().slice(0, 128));
 
       this.room = {
         code,
         version: 3,
         config,
         pinHash,
-        kickedTokenHashes: [],
+        kickedTokenHashes: Array.isArray(body.kickedTokenHashes) ? body.kickedTokenHashes.slice(0, 50) : [],
         hostId: '',
         hostTokenHash,
         creatorJoined: false,
@@ -180,6 +193,8 @@ export class GameRoom extends DurableObject<Env> {
         isFinalRound: false,
         emptyRounds: 0,
         endReason: null,
+        rematchVoteIds: [],
+        rematchEndsAt: null,
         players: {},
         bets: {},
         notes: {},
@@ -245,7 +260,7 @@ export class GameRoom extends DurableObject<Env> {
       this.sendWs(ws, { type: 'pong' });
       return;
     }
-    if (message.length > 4096) {
+    if (message.length > 16384) {
       this.sendWs(ws, { type: 'error', code: 'PAYLOAD_TOO_LARGE', message: 'Message too large.' });
       return;
     }
@@ -258,6 +273,10 @@ export class GameRoom extends DurableObject<Env> {
       return;
     }
     if (!payload || typeof payload.type !== 'string') return;
+    if (message.length > 4096 && payload.type !== 'rtc:signal') {
+      this.sendWs(ws, { type: 'error', code: 'PAYLOAD_TOO_LARGE', message: 'Message too large.' });
+      return;
+    }
 
     const room = await this.ensureLoaded();
     if (!room) {
@@ -285,8 +304,21 @@ export class GameRoom extends DurableObject<Env> {
       return;
     }
 
-    // Per-player flood protection (max 25 messages per 2s)
     const nowMs = Date.now();
+    if (payload.type === 'rtc:signal') {
+      if (attachment.isSpectator) return;
+      const sb = this.signalBuckets.get(attachment.playerId);
+      if (!sb || nowMs >= sb.resetAt) {
+        this.signalBuckets.set(attachment.playerId, { count: 1, resetAt: nowMs + 2000 });
+      } else {
+        sb.count += 1;
+        if (sb.count > 60) return;
+      }
+      this.handleRtcSignal(room, attachment, payload.toPlayerId, payload.signal);
+      return;
+    }
+
+    // Per-player flood protection (max 25 messages per 2s)
     const bucket = this.rateBuckets.get(attachment.playerId);
     if (!bucket || nowMs >= bucket.resetAt) {
       this.rateBuckets.set(attachment.playerId, { count: 1, resetAt: nowMs + 2000 });
@@ -296,6 +328,19 @@ export class GameRoom extends DurableObject<Env> {
         this.sendWs(ws, { type: 'error', code: 'RATE_LIMIT', message: 'Too many requests.' });
         return;
       }
+    }
+
+    if (attachment.isSpectator) {
+      if (payload.type === 'room:leave') {
+        this.sendWs(ws, { type: 'room:left' });
+        try {
+          ws.close(1000, 'Left room');
+        } catch {
+          // ignore
+        }
+        this.broadcastRosterUpdate(room, nowMs);
+      }
+      return;
     }
 
     const player = room.players[attachment.playerId];
@@ -311,6 +356,9 @@ export class GameRoom extends DurableObject<Env> {
       case 'room:config':
         await this.handleUpdateConfig(room, player, payload.config);
         break;
+      case 'room:rotate-code':
+        await this.handleRotateCode(room, player);
+        break;
       case 'player:kick':
         await this.handleKickPlayer(room, player, payload.playerId);
         break;
@@ -319,6 +367,9 @@ export class GameRoom extends DurableObject<Env> {
         break;
       case 'match:rematch':
         await this.handleRematch(room, player);
+        break;
+      case 'rematch:vote':
+        await this.handleRematchVote(room, player, Boolean(payload.ready));
         break;
       case 'host:claim':
         await this.handleClaimHost(room, player);
@@ -353,6 +404,9 @@ export class GameRoom extends DurableObject<Env> {
       case 'chat:send':
         await this.handleChat(room, player, payload.text);
         break;
+      case 'voice:state':
+        this.handleVoiceState(ws, attachment, Boolean(payload.active), Boolean(payload.muted));
+        break;
       default:
         break;
     }
@@ -372,10 +426,18 @@ export class GameRoom extends DurableObject<Env> {
 
     const now = Date.now();
     if (room.phase === 'LOBBY' || room.phase === 'ENDED') {
+      if (room.phase === 'ENDED' && room.rematchEndsAt !== null && now >= room.rematchEndsAt) {
+        await this.resetToLobby(room, now);
+        return;
+      }
       if (now >= room.expiresAt) {
         await this.destroyRoom();
       } else {
-        await this.ctx.storage.setAlarm(room.expiresAt);
+        const nextAlarm =
+          room.phase === 'ENDED' && room.rematchEndsAt !== null
+            ? Math.min(room.expiresAt, room.rematchEndsAt)
+            : room.expiresAt;
+        await this.ctx.storage.setAlarm(nextAlarm);
       }
       return;
     }
@@ -410,7 +472,7 @@ export class GameRoom extends DurableObject<Env> {
   private async handleAuth(
     ws: WebSocket,
     room: StoredRoom,
-    payload: { name?: string; sessionToken?: string; pin?: string; appearance?: Partial<PlayerAppearance> }
+    payload: { name?: string; sessionToken?: string; pin?: string; spectate?: boolean; appearance?: Partial<PlayerAppearance> }
   ): Promise<void> {
     const now = Date.now();
     const rawToken =
@@ -489,9 +551,45 @@ export class GameRoom extends DurableObject<Env> {
       if (!wasConnected) {
         this.addSystemChat(room, `${existing.name} returned`);
         await this.save();
-        this.broadcastRosterUpdate(room, now);
+        this.broadcastTableNotes(room);
+    this.broadcastVoiceRoster();
+    this.broadcastRosterUpdate(room, now);
         await this.syncDirectory(room);
       }
+      return;
+    }
+
+    if (payload.spectate && !existing) {
+      if (room.phase === 'ENDED') {
+        this.sendWs(ws, { type: 'error', code: 'ROOM_ENDED', message: 'This gathering is over.' });
+        try {
+          ws.close(4003, 'Room ended');
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (room.pinHash && tokenHash !== room.hostTokenHash) {
+        const provided = sanitizePin(payload.pin);
+        if (!provided) {
+          this.sendWs(ws, { type: 'error', code: 'PIN_REQUIRED', message: 'PIN required.' });
+          return;
+        }
+        const providedHash = await sha256Hex(provided);
+        if (providedHash !== room.pinHash) {
+          this.sendWs(ws, { type: 'error', code: 'WRONG_PIN', message: 'Incorrect PIN.' });
+          return;
+        }
+      }
+      const specId = `spec:${crypto.randomUUID()}`;
+      ws.serializeAttachment({ playerId: specId, tokenHash, isSpectator: true } satisfies WsAttachment);
+      this.sendWs(ws, {
+        type: 'room:joined',
+        reconnected: false,
+        sessionToken: rawToken,
+        state: this.buildSnapshot(room, specId, now, true),
+      });
+      this.broadcastRosterUpdate(room, now, specId);
       return;
     }
 
@@ -632,6 +730,8 @@ export class GameRoom extends DurableObject<Env> {
     this.lastAppearanceAt.set(player.id, now);
     player.appearance = sanitizeAppearance(rawAppearance, player.appearance);
     await this.save();
+    this.broadcastTableNotes(room);
+    this.broadcastVoiceRoster();
     this.broadcastRosterUpdate(room, now);
   }
 
@@ -640,6 +740,10 @@ export class GameRoom extends DurableObject<Env> {
     if (!attachment) return;
     const room = await this.ensureLoaded();
     if (!room) return;
+    if (attachment.isSpectator) {
+      this.broadcastRosterUpdate(room, Date.now());
+      return;
+    }
     const player = room.players[attachment.playerId];
     if (!player) return;
 
@@ -653,10 +757,15 @@ export class GameRoom extends DurableObject<Env> {
     player.connected = false;
     player.disconnectedAt = Date.now();
     room.readyPlayerIds = room.readyPlayerIds.filter(id => id !== player.id);
+    if (room.phase === 'ENDED') {
+      room.rematchVoteIds = (room.rematchVoteIds ?? []).filter(id => id !== player.id);
+      await this.syncRematchCountdown(room, Date.now());
+    }
 
     this.addSystemChat(room, `${player.name} disconnected`);
     await this.save();
     this.broadcastRosterUpdate(room, Date.now());
+    this.broadcastVoiceRoster();
     await this.syncDirectory(room);
 
     if (room.phase === 'BETTING') {
@@ -707,6 +816,8 @@ export class GameRoom extends DurableObject<Env> {
       // ignore
     }
 
+    this.broadcastTableNotes(room);
+    this.broadcastVoiceRoster();
     this.broadcastRosterUpdate(room, now);
     await this.syncDirectory(room);
     if (room.phase === 'BETTING') {
@@ -828,6 +939,8 @@ export class GameRoom extends DurableObject<Env> {
     room.hostId = player.id;
     this.addSystemChat(room, `${player.name} took over as host`);
     await this.save();
+    this.broadcastTableNotes(room);
+    this.broadcastVoiceRoster();
     this.broadcastRosterUpdate(room, now);
   }
 
@@ -877,14 +990,84 @@ export class GameRoom extends DurableObject<Env> {
     await this.syncDirectory(room);
   }
 
+  private async handleRotateCode(room: StoredRoom, host: PlayerState): Promise<void> {
+    if (room.phase !== 'LOBBY') {
+      this.sendToPlayer(host.id, { type: 'error', code: 'LOCKED', message: 'Cannot rotate after start.' });
+      return;
+    }
+    if (room.hostId !== host.id) {
+      this.sendToPlayer(host.id, { type: 'error', code: 'NOT_HOST', message: 'Host only.' });
+      return;
+    }
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const newCode = generateRoomCode();
+      if (newCode === room.code) continue;
+      const stub = this.env.GAME_ROOM.get(this.env.GAME_ROOM.idFromName(newCode));
+      const res = await stub.fetch('https://room.internal/init', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code: newCode,
+          config: room.config,
+          hostTokenHash: room.hostTokenHash,
+          pinHash: room.pinHash,
+          kickedTokenHashes: room.kickedTokenHashes,
+        }),
+      });
+      if (res.ok) {
+        const oldCode = room.code;
+        room.expiresAt = Date.now() + 10_000;
+        await this.save();
+        await this.ctx.storage.setAlarm(room.expiresAt);
+        try {
+          const dir = this.env.ROOM_DIRECTORY.get(this.env.ROOM_DIRECTORY.idFromName('global'));
+          await dir.fetch(`https://dir.internal/room/${oldCode}`, { method: 'DELETE' });
+        } catch {
+          // ignore
+        }
+        this.broadcastAll({ type: 'room:rotated', code: newCode });
+        return;
+      }
+    }
+    this.sendToPlayer(host.id, { type: 'error', code: 'ROTATE_FAILED', message: 'Could not generate a new code.' });
+  }
+
+  private async handleRematchVote(room: StoredRoom, player: PlayerState, ready: boolean): Promise<void> {
+    if (room.phase !== 'ENDED') return;
+    const set = new Set(room.rematchVoteIds ?? []);
+    if (ready) set.add(player.id);
+    else set.delete(player.id);
+    room.rematchVoteIds = Array.from(set);
+    const now = Date.now();
+    await this.syncRematchCountdown(room, now);
+    await this.save();
+    this.broadcastSnapshots(room, now);
+  }
+
+  private async syncRematchCountdown(room: StoredRoom, now: number): Promise<void> {
+    const connected = Object.values(room.players).filter(p => p.connected && !p.left);
+    const voteSet = new Set(room.rematchVoteIds ?? []);
+    if (connected.length > 0 && connected.every(p => voteSet.has(p.id))) {
+      if (room.rematchEndsAt === null) {
+        room.rematchEndsAt = now + 5000;
+        await this.ctx.storage.setAlarm(Math.min(room.expiresAt, room.rematchEndsAt));
+      }
+    } else if (room.rematchEndsAt !== null) {
+      room.rematchEndsAt = null;
+      await this.ctx.storage.setAlarm(room.expiresAt);
+    }
+  }
+
   private async handleRematch(room: StoredRoom, player: PlayerState): Promise<void> {
     if (room.phase !== 'ENDED') return;
     if (room.hostId !== player.id) {
       this.sendToPlayer(player.id, { type: 'error', code: 'NOT_HOST', message: 'Only the host can start a rematch.' });
       return;
     }
+    await this.resetToLobby(room, Date.now());
+  }
 
-    const now = Date.now();
+  private async resetToLobby(room: StoredRoom, now: number): Promise<void> {
     room.phase = 'LOBBY';
     room.round = 0;
     room.settledRounds = [];
@@ -896,6 +1079,8 @@ export class GameRoom extends DurableObject<Env> {
     room.isFinalRound = false;
     room.emptyRounds = 0;
     room.endReason = null;
+    room.rematchVoteIds = [];
+    room.rematchEndsAt = null;
     room.bets = {};
     room.notes = {};
     room.matchNotesArchive = [];
@@ -1083,6 +1268,8 @@ export class GameRoom extends DurableObject<Env> {
     room.phaseEndsAt = null;
     room.rollStartedAt = null;
     room.readyPlayerIds = [];
+    room.rematchVoteIds = [];
+    room.rematchEndsAt = null;
     room.endReason = reason;
     room.expiresAt = now + GAME_CONSTANTS.ENDED_TTL_MS;
 
@@ -1433,6 +1620,53 @@ export class GameRoom extends DurableObject<Env> {
     }
   }
 
+  // ── Voice Chat Signaling (P2P WebRTC via DO WS) ─────────
+
+  private handleVoiceState(ws: WebSocket, att: WsAttachment, active: boolean, muted: boolean): void {
+    ws.serializeAttachment({ ...att, voiceActive: active, voiceMuted: muted } satisfies WsAttachment);
+    this.broadcastVoiceRoster();
+  }
+
+  private handleRtcSignal(
+    room: StoredRoom,
+    sender: WsAttachment,
+    toPlayerId: string,
+    signal: { sdp?: { type: string; sdp: string }; candidate?: Record<string, unknown> | null }
+  ): void {
+    if (!toPlayerId || toPlayerId === sender.playerId) return;
+    const target = room.players[toPlayerId];
+    if (!target || !target.connected || target.left) return;
+    if (!signal || typeof signal !== 'object') return;
+    // Server stamps fromPlayerId authoritatively
+    this.sendToPlayer(toPlayerId, {
+      type: 'rtc:signal',
+      fromPlayerId: sender.playerId,
+      signal,
+    });
+  }
+
+  private collectVoiceStates(): Array<{ playerId: string; active: boolean; muted: boolean }> {
+    const out: Array<{ playerId: string; active: boolean; muted: boolean }> = [];
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = this.getAttachment(ws);
+      if (!att || att.isSpectator || !att.voiceActive) continue;
+      out.push({ playerId: att.playerId, active: true, muted: Boolean(att.voiceMuted) });
+    }
+    return out;
+  }
+
+  private broadcastVoiceRoster(): void {
+    this.broadcastAll({ type: 'voice:roster', voiceStates: this.collectVoiceStates() });
+  }
+
+  private countSpectators(): number {
+    let n = 0;
+    for (const ws of this.ctx.getWebSockets()) {
+      if (this.getAttachment(ws)?.isSpectator) n += 1;
+    }
+    return n;
+  }
+
   // ── Snapshots & Privacy-Safe Broadcasts ──────────────────
 
   private countActiveSeats(room: StoredRoom): number {
@@ -1468,15 +1702,16 @@ export class GameRoom extends DurableObject<Env> {
     };
   }
 
-  private buildSnapshot(room: StoredRoom, forPlayerId: string, now: number): RoomSnapshot {
-    const player = room.players[forPlayerId];
+  private buildSnapshot(room: StoredRoom, forPlayerId: string, now: number, isSpectator = false): RoomSnapshot {
+    const player = isSpectator ? undefined : room.players[forPlayerId];
     const host = room.players[room.hostId];
     const hostCanBeClaimedAt =
       host && !host.connected && host.disconnectedAt !== null
         ? host.disconnectedAt + GAME_CONSTANTS.HOST_CLAIM_GRACE_MS
         : null;
 
-    const showCurrentRoll = room.phase === 'ROLLING' || room.phase === 'PAYOUT';
+    // Anti-spoiler: diceResults and revealedRoundSeed are held back until PAYOUT
+    const showCurrentRoll = room.phase === 'PAYOUT';
     // Strip private win info from round history during active play
     const publicHistory: PublicRoundHistoryEntry[] = room.history.map(h => ({
       round: h.round,
@@ -1502,9 +1737,14 @@ export class GameRoom extends DurableObject<Env> {
       rollStartedAt: room.rollStartedAt,
       isFinalRound: room.isFinalRound,
       endReason: room.endReason,
+      isSpectator,
+      spectatorCount: this.countSpectators(),
+      voiceStates: this.collectVoiceStates(),
+      rematchVoteIds: room.rematchVoteIds ?? [],
+      rematchEndsAt: room.rematchEndsAt ?? null,
       players: toPublicPlayers(room.players, room.hostId, room.readyPlayerIds),
       readyPlayerIds: room.readyPlayerIds,
-      myPlayerId: forPlayerId,
+      myPlayerId: isSpectator ? '' : forPlayerId,
       myFinance: player
         ? this.buildPrivateFinance(room, player)
         : {
@@ -1522,7 +1762,7 @@ export class GameRoom extends DurableObject<Env> {
           },
       tableNotes: this.buildAnonymousTableNotes(room),
       roundCommitHash: room.currentRoundCommit,
-      revealedRoundSeed: room.revealedRoundSeed,
+      revealedRoundSeed: showCurrentRoll ? room.revealedRoundSeed : null,
       diceResults: showCurrentRoll ? room.diceResults : room.lastResults,
       diceCounts: showCurrentRoll ? room.diceCounts : room.lastCounts,
       allUnique: showCurrentRoll ? room.allUnique : (room.history[room.history.length - 1]?.allUnique ?? false),
@@ -1594,10 +1834,11 @@ export class GameRoom extends DurableObject<Env> {
   private broadcastSnapshots(room: StoredRoom, now: number): void {
     for (const ws of this.ctx.getWebSockets()) {
       const att = this.getAttachment(ws);
-      if (!att || !room.players[att.playerId]) continue;
+      if (!att) continue;
+      if (!att.isSpectator && !room.players[att.playerId]) continue;
       this.sendWs(ws, {
         type: 'room:state',
-        state: this.buildSnapshot(room, att.playerId, now),
+        state: this.buildSnapshot(room, att.playerId, now, Boolean(att.isSpectator)),
       });
     }
   }
@@ -1610,10 +1851,12 @@ export class GameRoom extends DurableObject<Env> {
         : null;
     const publicPlayers = toPublicPlayers(room.players, room.hostId, room.readyPlayerIds);
     const lastChat = room.chat[room.chat.length - 1] ?? null;
+    const spectatorCount = this.countSpectators();
 
     for (const ws of this.ctx.getWebSockets()) {
       const att = this.getAttachment(ws);
-      if (!att || !room.players[att.playerId]) continue;
+      if (!att) continue;
+      if (!att.isSpectator && !room.players[att.playerId]) continue;
       if (excludePlayerId && att.playerId === excludePlayerId) continue;
       this.sendWs(ws, {
         type: 'roster:update',
@@ -1622,6 +1865,7 @@ export class GameRoom extends DurableObject<Env> {
         hostCanBeClaimedAt,
         players: publicPlayers,
         readyPlayerIds: room.readyPlayerIds,
+        spectatorCount,
         systemMessage: lastChat?.system ? lastChat : null,
       });
     }
