@@ -1,59 +1,94 @@
+import type { Denomination, ReactionType, TableLayout } from './config.ts';
+
 export type GamePhase = 'LOBBY' | 'BETTING' | 'LOCKED' | 'ROLLING' | 'PAYOUT' | 'ENDED';
 
 export type DieValue = 1 | 2 | 3 | 4 | 5 | 6;
 
+export interface PlayerAppearance {
+  shirtColor: string;
+  trouserColor: string;
+}
+
 export interface RoomConfig {
+  roomName: string;
+  isPublic: boolean;
+  isLocked: boolean;
+  hasPin: boolean;
+  maxPlayers: number;
   durationMinutes: number;
   bettingSeconds: number;
   startingCoins: number;
-  allowDebt: boolean;
+  creditLimit: number;
+  tableLayout: TableLayout;
 }
 
 export interface BetMap {
   [number: number]: number;
 }
 
+export interface WagerNote {
+  id: string;
+  number: DieValue;
+  denomination: Denomination;
+  offsetX: number;
+  offsetZ: number;
+  rotation: number;
+  layer: number;
+}
+
+/** Public physical note shown on the table (zero owner/playerId/balance info leaked). */
+export interface DisclosedNote {
+  id: string;
+  number: DieValue;
+  denomination: Denomination;
+  offsetX: number;
+  offsetZ: number;
+  rotation: number;
+  layer: number;
+}
+
 export interface PlayerState {
   id: string;
   tokenHash: string;
   name: string;
-  color: string;
+  seatIndex: number;
+  appearance: PlayerAppearance;
   balance: number;
+  debt: number;
+  totalCreditReceived: number;
+  totalDebtRepaid: number;
+  totalWagered: number;
+  totalEarnings: number;
+  processedCreditIds: string[];
   connected: boolean;
   left: boolean;
   joinedAt: number;
   disconnectedAt: number | null;
   lastChatAt: number;
-  lastBets: BetMap;
-  totalWon: number;
-  totalLost: number;
+  lastReactionAt: number;
+  lastRoundNotes: Array<{ number: DieValue; denomination: Denomination }>;
   roundsPlayed: number;
   roundsWon: number;
   bestRoundNet: number;
-  lastRoundNet: number;
 }
 
+/** Safe public projection — contains ZERO financial fields during active matches. */
 export interface PublicPlayer {
   id: string;
   name: string;
-  color: string;
-  balance: number;
+  seatIndex: number;
+  appearance: PlayerAppearance;
   connected: boolean;
   left: boolean;
   isHost: boolean;
   isReady: boolean;
-  currentBetTotal: number;
-  lastRoundNet: number;
-  roundsWon: number;
-  totalWon: number;
-  bestRoundNet: number;
 }
 
 export interface BetDetail {
   number: DieValue;
   bet: number;
   count: number;
-  credit: number;
+  incomingEarnings: number;
   net: number;
   won: boolean;
   reason: 'match' | 'single' | 'miss' | 'house_discard';
@@ -61,9 +96,28 @@ export interface BetDetail {
 
 export interface PlayerPayout {
   totalBet: number;
-  credited: number;
+  incomingEarnings: number;
+  debtRepaid: number;
+  creditedToBalance: number;
+  debtAfter: number;
+  balanceAfter: number;
   net: number;
   details: BetDetail[];
+}
+
+/** Private financial state delivered ONLY to its owning player socket. */
+export interface PrivateFinance {
+  balance: number;
+  debt: number;
+  creditReceived: number;
+  creditRepaid: number;
+  creditLimit: number;
+  totalWagered: number;
+  totalEarnings: number;
+  bets: BetMap;
+  notes: WagerNote[];
+  lastRoundNotes: Array<{ number: DieValue; denomination: Denomination }>;
+  lastPayout: PlayerPayout | null;
 }
 
 export interface DiceCounts {
@@ -75,12 +129,18 @@ export interface DiceCounts {
   6: number;
 }
 
-export interface RoundHistoryEntry {
+/** Public round history entry — omits private win amounts/identities during active play. */
+export interface PublicRoundHistoryEntry {
   round: number;
   timestamp: number;
   results: DieValue[];
   counts: DiceCounts;
   allUnique: boolean;
+  commitHash: string | null;
+  revealedSeed: string | null;
+}
+
+export interface StoredRoundHistoryEntry extends PublicRoundHistoryEntry {
   biggestWin: { playerId: string; playerName: string; net: number } | null;
 }
 
@@ -88,23 +148,34 @@ export interface ChatMessage {
   id: string;
   playerId: string | null;
   name: string;
-  color: string | null;
   text: string;
   timestamp: number;
   system?: boolean;
+}
+
+export interface ReactionEvent {
+  id: string;
+  playerId: string;
+  name: string;
+  reaction: ReactionType;
+  timestamp: number;
 }
 
 export interface LeaderboardEntry {
   rank: number;
   id: string;
   name: string;
-  color: string;
-  balance: number;
-  netFromStart: number;
-  roundsWon: number;
-  totalWon: number;
-  bestRoundNet: number;
+  appearance: PlayerAppearance;
   connected: boolean;
+  finalBalance: number;
+  totalWagered: number;
+  totalEarnings: number;
+  totalCreditReceived: number;
+  totalDebtRepaid: number;
+  remainingDebt: number;
+  netResult: number;
+  roundsWon: number;
+  bestRoundNet: number;
 }
 
 export interface MatchHighlights {
@@ -122,15 +193,27 @@ export interface MatchHighlights {
   } | null;
 }
 
+export interface FinalDisclosure {
+  leaderboard: LeaderboardEntry[];
+  highlights: MatchHighlights;
+  mixedNotesByRegion: Record<number, DisclosedNote[]>;
+}
+
 export interface StoredRoom {
   code: string;
   version: number;
   config: RoomConfig;
+  pinHash: string | null;
+  kickedTokenHashes: string[];
   hostId: string;
   hostTokenHash: string;
   creatorJoined: boolean;
   phase: GamePhase;
   round: number;
+  currentRoundSeed: string | null;
+  currentRoundCommit: string | null;
+  revealedRoundSeed: string | null;
+  settledRounds: number[];
   createdAt: number;
   matchStartedAt: number | null;
   matchEndsAt: number | null;
@@ -142,6 +225,8 @@ export interface StoredRoom {
   endReason: 'time' | 'empty' | null;
   players: Record<string, PlayerState>;
   bets: Record<string, BetMap>;
+  notes: Record<string, WagerNote[]>;
+  matchNotesArchive: Array<{ number: DieValue; denomination: Denomination }>;
   readyPlayerIds: string[];
   diceResults: DieValue[] | null;
   diceCounts: DiceCounts | null;
@@ -149,8 +234,9 @@ export interface StoredRoom {
   lastResults: DieValue[] | null;
   lastCounts: DiceCounts | null;
   payouts: Record<string, PlayerPayout> | null;
-  history: RoundHistoryEntry[];
+  history: StoredRoundHistoryEntry[];
   chat: ChatMessage[];
+  disclosureSeed: string;
   expiresAt: number;
 }
 
@@ -169,20 +255,20 @@ export interface RoomSnapshot {
   isFinalRound: boolean;
   endReason: 'time' | 'empty' | null;
   players: PublicPlayer[];
-  bets: Record<string, BetMap>;
   readyPlayerIds: string[];
   myPlayerId: string;
-  myBalance: number;
-  myLastBets: BetMap;
+  myFinance: PrivateFinance;
+  /** Live physical notes on the table (no owner identity, no balance/debt exposed). */
+  tableNotes: DisclosedNote[];
+  roundCommitHash: string | null;
+  revealedRoundSeed: string | null;
   diceResults: DieValue[] | null;
   diceCounts: DiceCounts | null;
   allUnique: boolean;
-  payouts: Record<string, PlayerPayout> | null;
-  history: RoundHistoryEntry[];
+  history: PublicRoundHistoryEntry[];
   chat: ChatMessage[];
-  leaderboard: LeaderboardEntry[];
-  highlights: MatchHighlights;
   hostCanBeClaimedAt: number | null;
+  finalDisclosure: FinalDisclosure | null;
   durations: {
     lockedMs: number;
     rollingMs: number;
@@ -199,67 +285,44 @@ export interface RoomSummary {
   config?: RoomConfig;
 }
 
+export interface PublicRoomListing {
+  code: string;
+  roomName: string;
+  phase: GamePhase;
+  playerCount: number;
+  maxPlayers: number;
+  durationMinutes: number;
+  startingCoins: number;
+  tableLayout: TableLayout;
+  createdAt: number;
+}
+
 export interface Env {
   GAME_ROOM: DurableObjectNamespace;
+  ROOM_DIRECTORY: DurableObjectNamespace;
   ASSETS: Fetcher;
 }
 
 export type ClientMessage =
-  | { type: 'auth'; name?: string; sessionToken?: string }
-  | { type: 'room:config'; config: Partial<RoomConfig> }
+  | { type: 'auth'; name?: string; sessionToken?: string; pin?: string; appearance?: Partial<PlayerAppearance> }
+  | { type: 'appearance:update'; appearance: Partial<PlayerAppearance> }
+  | { type: 'room:config'; config: Partial<RoomConfig> & { pin?: string } }
+  | { type: 'player:kick'; playerId: string }
   | { type: 'match:start' }
   | { type: 'match:rematch' }
   | { type: 'host:claim' }
   | { type: 'room:leave' }
-  | { type: 'bet:place'; number: number; amount: number }
+  | { type: 'bet:place'; number: number; denomination: number }
+  | { type: 'bet:undo' }
   | { type: 'bet:remove'; number: number }
   | { type: 'bet:clear' }
   | { type: 'bet:repeat' }
+  | { type: 'credit:request'; amount: number; requestId: string }
   | { type: 'round:ready'; ready: boolean }
+  | { type: 'reaction:send'; reaction: ReactionType }
   | { type: 'chat:send'; text: string };
 
 export interface WsAttachment {
   playerId: string;
   tokenHash: string;
 }
-
-export const GAME_CONSTANTS = {
-  MAX_PLAYERS: 10,
-  MIN_BET: 50,
-  MAX_BET_PER_CELL: 100_000,
-  CHIP_VALUES: [50, 100, 200, 500, 1000] as const,
-  ALLOWED_DURATIONS_MIN: [3, 5, 10, 15, 30] as const,
-  ALLOWED_BETTING_SEC: [15, 20, 30] as const,
-  ALLOWED_STARTING_COINS: [500, 1000, 2000, 5000] as const,
-  DEFAULT_CONFIG: {
-    durationMinutes: 5,
-    bettingSeconds: 20,
-    startingCoins: 1000,
-    allowDebt: false,
-  } as RoomConfig,
-  LOCKED_MS: 1200,
-  ROLLING_MS: 4200,
-  PAYOUT_MS: 4200,
-  DICE_COUNT: 6,
-  MIN_MATCHES_FOR_PAYOUT: 2,
-  CHAT_COOLDOWN_MS: 1000,
-  CHAT_MAX_LENGTH: 200,
-  CHAT_HISTORY_LIMIT: 100,
-  ROUND_HISTORY_LIMIT: 100,
-  HOST_CLAIM_GRACE_MS: 45_000,
-  LOBBY_TTL_MS: 2 * 60 * 60 * 1000,
-  ENDED_TTL_MS: 30 * 60 * 1000,
-  INACTIVE_SEAT_GRACE_MS: 5 * 60 * 1000,
-  CHIP_COLORS: [
-    '#B82925', // lacquer crimson
-    '#1E6F8C', // peacock teal
-    '#2E7D32', // tulsi emerald
-    '#C87D14', // marigold amber
-    '#6D3B8E', // royal plum
-    '#0E7490', // deep cyan
-    '#C2410C', // burnt saffron
-    '#BE185D', // lotus rose
-    '#3F51B5', // indigo ink
-    '#5D4037', // rosewood
-  ] as const,
-} as const;

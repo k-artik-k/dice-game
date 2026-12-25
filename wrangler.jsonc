@@ -1,18 +1,22 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
-  "name": "roll-and-stake",
+  "name": "dice-game",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
   "assets": {
-    "directory": "./public",
+    "directory": "./dist/client",
     "binding": "ASSETS",
-    "run_worker_first": ["/api/*"]
+    "run_worker_first": true
   },
   "durable_objects": {
     "bindings": [
       {
         "name": "GAME_ROOM",
         "class_name": "GameRoom"
+      },
+      {
+        "name": "ROOM_DIRECTORY",
+        "class_name": "RoomDirectory"
       }
     ]
   },
@@ -20,6 +24,10 @@
     {
       "tag": "v1",
       "new_sqlite_classes": ["GameRoom"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["RoomDirectory"]
     }
   ],
   "observability": {

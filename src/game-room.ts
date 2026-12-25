@@ -1,40 +1,58 @@
 import { DurableObject } from 'cloudflare:workers';
-import {
-  GAME_CONSTANTS,
-  type ChatMessage,
-  type ClientMessage,
-  type Env,
-  type PlayerState,
-  type RoomConfig,
-  type RoomSnapshot,
-  type RoomSummary,
-  type StoredRoom,
-  type WsAttachment,
+import { GAME_CONSTANTS, type Denomination, type ReactionType } from './config.ts';
+import type {
+  ChatMessage,
+  ClientMessage,
+  DieValue,
+  Env,
+  FinalDisclosure,
+  PlayerAppearance,
+  PlayerState,
+  PublicRoundHistoryEntry,
+  RoomConfig,
+  RoomSnapshot,
+  RoomSummary,
+  StoredRoom,
+  WsAttachment,
 } from './types.ts';
 import {
+  applyCreditRepayment,
+  buildDisclosedMixedNotes,
   buildLeaderboard,
   buildMatchHighlights,
   calculateRoundPayouts,
   countDice,
+  createWagerNote,
+  generateRoundSeed,
   isAllUnique,
-  isValidBetAmount,
+  isValidCreditAmount,
+  isValidDenomination,
   isValidDieNumber,
+  isValidReaction,
   normalizeRoomCode,
-  pickAvailableColor,
+  pickDefaultAppearance,
+  pickNextSeatIndex,
   rollDice,
+  rollDiceFromSeed,
+  sanitizeAppearance,
   sanitizeChatText,
   sanitizeConfig,
   sanitizeName,
+  sanitizePin,
   sha256Hex,
   sumBets,
   toPublicPlayers,
 } from './rules.ts';
 
 const STORAGE_KEY = 'room';
+const MAX_ARCHIVE_NOTES = 900;
 
 export class GameRoom extends DurableObject<Env> {
   private room: StoredRoom | null = null;
   private loaded = false;
+  private rateBuckets = new Map<string, { count: number; resetAt: number }>();
+  private lastAppearanceAt = new Map<string, number>();
+  private lastConfigAt = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -59,7 +77,35 @@ export class GameRoom extends DurableObject<Env> {
     }
   }
 
+  private async syncDirectory(room: StoredRoom): Promise<void> {
+    try {
+      const dir = this.env.ROOM_DIRECTORY.get(this.env.ROOM_DIRECTORY.idFromName('global'));
+      if (!room.config.isPublic || room.phase === 'ENDED') {
+        await dir.fetch(`https://dir.internal/room/${room.code}`, { method: 'DELETE' });
+        return;
+      }
+      await dir.fetch('https://dir.internal/upsert', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code: room.code,
+          roomName: room.config.roomName || `Table ${room.code}`,
+          phase: room.phase,
+          playerCount: this.countActiveSeats(room),
+          maxPlayers: room.config.maxPlayers,
+          durationMinutes: room.config.durationMinutes,
+          startingCoins: room.config.startingCoins,
+          tableLayout: room.config.tableLayout,
+          createdAt: room.createdAt,
+        }),
+      });
+    } catch {
+      // Directory updates are best-effort and must never break gameplay
+    }
+  }
+
   private async destroyRoom(): Promise<void> {
+    const oldCode = this.room?.code;
     for (const ws of this.ctx.getWebSockets()) {
       try {
         ws.close(1000, 'Room expired');
@@ -71,12 +117,19 @@ export class GameRoom extends DurableObject<Env> {
     this.loaded = true;
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
+    if (oldCode) {
+      try {
+        const dir = this.env.ROOM_DIRECTORY.get(this.env.ROOM_DIRECTORY.idFromName('global'));
+        await dir.fetch(`https://dir.internal/room/${oldCode}`, { method: 'DELETE' });
+      } catch {
+        // ignore
+      }
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
 
-    // Internal: initialize a newly created room
     if (request.method === 'POST' && url.pathname === '/init') {
       const existing = await this.ensureLoaded();
       if (existing) {
@@ -88,7 +141,7 @@ export class GameRoom extends DurableObject<Env> {
       }
       const body = rawBody as {
         code?: string;
-        config?: Partial<RoomConfig>;
+        config?: Partial<RoomConfig> & { pin?: string };
         hostToken?: string;
       };
       const code = normalizeRoomCode(body.code);
@@ -98,18 +151,26 @@ export class GameRoom extends DurableObject<Env> {
       }
 
       const now = Date.now();
-      const config = sanitizeConfig(body.config);
+      const rawPin = sanitizePin(body.config?.pin);
+      const pinHash = rawPin ? await sha256Hex(rawPin) : null;
+      const config = sanitizeConfig({ ...body.config, hasPin: Boolean(pinHash) });
       const hostTokenHash = await sha256Hex(hostToken.trim().slice(0, 128));
 
       this.room = {
         code,
-        version: 1,
+        version: 3,
         config,
+        pinHash,
+        kickedTokenHashes: [],
         hostId: '',
         hostTokenHash,
         creatorJoined: false,
         phase: 'LOBBY',
         round: 0,
+        currentRoundSeed: null,
+        currentRoundCommit: null,
+        revealedRoundSeed: null,
+        settledRounds: [],
         createdAt: now,
         matchStartedAt: null,
         matchEndsAt: null,
@@ -121,6 +182,8 @@ export class GameRoom extends DurableObject<Env> {
         endReason: null,
         players: {},
         bets: {},
+        notes: {},
+        matchNotesArchive: [],
         readyPlayerIds: [],
         diceResults: null,
         diceCounts: null,
@@ -130,46 +193,43 @@ export class GameRoom extends DurableObject<Env> {
         payouts: null,
         history: [],
         chat: [],
+        disclosureSeed: `${code}:${now}`,
         expiresAt: now + GAME_CONSTANTS.LOBBY_TTL_MS,
       };
       this.loaded = true;
       await this.save();
       await this.ctx.storage.setAlarm(this.room.expiresAt);
+      await this.syncDirectory(this.room);
 
       return Response.json({ ok: true, code, config });
     }
 
-    // Internal: summary check
     if (request.method === 'GET' && url.pathname === '/summary') {
       const room = await this.ensureLoaded();
       if (!room) {
         const summary: RoomSummary = { exists: false, code: url.searchParams.get('code') || '' };
         return Response.json(summary, { status: 404 });
       }
-      const activeCount = this.countActiveSeats(room);
       const summary: RoomSummary = {
         exists: true,
         code: room.code,
         phase: room.phase,
-        playerCount: activeCount,
-        maxPlayers: GAME_CONSTANTS.MAX_PLAYERS,
+        playerCount: this.countActiveSeats(room),
+        maxPlayers: room.config.maxPlayers,
         config: room.config,
       };
       return Response.json(summary);
     }
 
-    // WebSocket upgrade
     if (url.pathname === '/ws') {
       const upgrade = request.headers.get('Upgrade');
       if (!upgrade || upgrade.toLowerCase() !== 'websocket') {
         return new Response('Expected WebSocket upgrade', { status: 426 });
       }
-
       const room = await this.ensureLoaded();
       if (!room) {
         return Response.json({ error: 'Room not found' }, { status: 404 });
       }
-
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
       this.ctx.acceptWebSocket(server);
@@ -197,12 +257,11 @@ export class GameRoom extends DurableObject<Env> {
       this.sendWs(ws, { type: 'error', code: 'BAD_JSON', message: 'Invalid message format.' });
       return;
     }
-
     if (!payload || typeof payload.type !== 'string') return;
 
     const room = await this.ensureLoaded();
     if (!room) {
-      this.sendWs(ws, { type: 'error', code: 'ROOM_NOT_FOUND', message: 'This room no longer exists.' });
+      this.sendWs(ws, { type: 'error', code: 'ROOM_NOT_FOUND', message: 'This table no longer exists.' });
       try {
         ws.close(4004, 'Room not found');
       } catch {
@@ -212,8 +271,7 @@ export class GameRoom extends DurableObject<Env> {
     }
 
     if (payload.type === 'auth') {
-      const existingAtt = this.getAttachment(ws);
-      if (existingAtt) {
+      if (this.getAttachment(ws)) {
         this.sendWs(ws, { type: 'error', code: 'ALREADY_AUTH', message: 'Already joined on this connection.' });
         return;
       }
@@ -227,6 +285,19 @@ export class GameRoom extends DurableObject<Env> {
       return;
     }
 
+    // Per-player flood protection (max 25 messages per 2s)
+    const nowMs = Date.now();
+    const bucket = this.rateBuckets.get(attachment.playerId);
+    if (!bucket || nowMs >= bucket.resetAt) {
+      this.rateBuckets.set(attachment.playerId, { count: 1, resetAt: nowMs + 2000 });
+    } else {
+      bucket.count += 1;
+      if (bucket.count > 25) {
+        this.sendWs(ws, { type: 'error', code: 'RATE_LIMIT', message: 'Too many requests.' });
+        return;
+      }
+    }
+
     const player = room.players[attachment.playerId];
     if (!player || player.tokenHash !== attachment.tokenHash) {
       this.sendWs(ws, { type: 'error', code: 'UNAUTHORIZED', message: 'Invalid session.' });
@@ -234,8 +305,14 @@ export class GameRoom extends DurableObject<Env> {
     }
 
     switch (payload.type) {
+      case 'appearance:update':
+        await this.handleAppearanceUpdate(room, player, payload.appearance);
+        break;
       case 'room:config':
         await this.handleUpdateConfig(room, player, payload.config);
+        break;
+      case 'player:kick':
+        await this.handleKickPlayer(room, player, payload.playerId);
         break;
       case 'match:start':
         await this.handleStartMatch(room, player);
@@ -250,7 +327,10 @@ export class GameRoom extends DurableObject<Env> {
         await this.handleLeave(ws, room, player);
         break;
       case 'bet:place':
-        await this.handlePlaceBet(room, player, payload.number, payload.amount);
+        await this.handlePlaceBet(room, player, payload.number, payload.denomination);
+        break;
+      case 'bet:undo':
+        await this.handleUndoBet(room, player);
         break;
       case 'bet:remove':
         await this.handleRemoveBet(room, player, payload.number);
@@ -261,8 +341,14 @@ export class GameRoom extends DurableObject<Env> {
       case 'bet:repeat':
         await this.handleRepeatBets(room, player);
         break;
+      case 'credit:request':
+        await this.handleCreditRequest(room, player, payload.amount, payload.requestId);
+        break;
       case 'round:ready':
         await this.handleReadyToggle(room, player, Boolean(payload.ready));
+        break;
+      case 'reaction:send':
+        await this.handleReaction(room, player, payload.reaction);
         break;
       case 'chat:send':
         await this.handleChat(room, player, payload.text);
@@ -272,7 +358,7 @@ export class GameRoom extends DurableObject<Env> {
     }
   }
 
-  async webSocketClose(ws: WebSocket, _code: number, _reason: string, _wasClean: boolean): Promise<void> {
+  async webSocketClose(ws: WebSocket): Promise<void> {
     await this.handleDisconnect(ws);
   }
 
@@ -285,7 +371,6 @@ export class GameRoom extends DurableObject<Env> {
     if (!room) return;
 
     const now = Date.now();
-
     if (room.phase === 'LOBBY' || room.phase === 'ENDED') {
       if (now >= room.expiresAt) {
         await this.destroyRoom();
@@ -294,22 +379,18 @@ export class GameRoom extends DurableObject<Env> {
       }
       return;
     }
-
     if (room.phase === 'BETTING') {
       await this.transitionToLocked(room, now);
       return;
     }
-
     if (room.phase === 'LOCKED') {
       await this.transitionToRolling(room, now);
       return;
     }
-
     if (room.phase === 'ROLLING') {
       await this.transitionToPayout(room, now);
       return;
     }
-
     if (room.phase === 'PAYOUT') {
       const connectedCount = Object.values(room.players).filter(p => p.connected && !p.left).length;
       if (connectedCount === 0 && room.emptyRounds >= 2) {
@@ -324,12 +405,12 @@ export class GameRoom extends DurableObject<Env> {
     }
   }
 
-  // ── Auth & Presence ──────────────────────────────────────
+  // ── Auth, Presence & Appearance ──────────────────────────
 
   private async handleAuth(
     ws: WebSocket,
     room: StoredRoom,
-    payload: { name?: string; sessionToken?: string }
+    payload: { name?: string; sessionToken?: string; pin?: string; appearance?: Partial<PlayerAppearance> }
   ): Promise<void> {
     const now = Date.now();
     const rawToken =
@@ -338,14 +419,23 @@ export class GameRoom extends DurableObject<Env> {
         : crypto.randomUUID();
     const tokenHash = await sha256Hex(rawToken);
 
-    // Check existing player reconnect
+    if (room.kickedTokenHashes.includes(tokenHash)) {
+      this.sendWs(ws, { type: 'error', code: 'KICKED', message: 'Removed from this table.' });
+      try {
+        ws.close(4005, 'Kicked');
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
     const existing = Object.values(room.players).find(p => p.tokenHash === tokenHash);
     if (existing) {
-      if (existing.left && this.countActiveSeats(room) >= GAME_CONSTANTS.MAX_PLAYERS) {
+      if (existing.left && this.countActiveSeats(room) >= room.config.maxPlayers) {
         this.sendWs(ws, {
           type: 'error',
           code: 'ROOM_FULL',
-          message: `Room is full (max ${GAME_CONSTANTS.MAX_PLAYERS} players).`,
+          message: `This table is full (max ${room.config.maxPlayers} players).`,
         });
         try {
           ws.close(4002, 'Room full');
@@ -360,10 +450,13 @@ export class GameRoom extends DurableObject<Env> {
       existing.left = false;
       existing.disconnectedAt = null;
       if (payload.name && room.phase === 'LOBBY') {
-        existing.name = sanitizeName(payload.name, existing.name);
+        const cleaned = sanitizeName(payload.name);
+        if (cleaned) existing.name = cleaned;
+      }
+      if (payload.appearance) {
+        existing.appearance = sanitizeAppearance(payload.appearance, existing.appearance);
       }
 
-      // Attach before closing superseded sockets so close handler sees the new live socket
       const attachment: WsAttachment = { playerId: existing.id, tokenHash };
       ws.serializeAttachment(attachment);
 
@@ -371,10 +464,7 @@ export class GameRoom extends DurableObject<Env> {
         if (oldWs === ws) continue;
         const att = this.getAttachment(oldWs);
         if (att && att.playerId === existing.id) {
-          this.sendWs(oldWs, {
-            type: 'session:replaced',
-            message: 'Opened in another tab or window.',
-          });
+          this.sendWs(oldWs, { type: 'session:replaced', message: 'Opened in another tab or window.' });
           try {
             oldWs.close(4001, 'Session replaced');
           } catch {
@@ -383,7 +473,6 @@ export class GameRoom extends DurableObject<Env> {
         }
       }
 
-      // Only restore host when host slot is empty (never override intentional host transfer)
       if (!room.hostId || !room.players[room.hostId]) {
         room.hostId = existing.id;
       }
@@ -398,19 +487,19 @@ export class GameRoom extends DurableObject<Env> {
       });
 
       if (!wasConnected) {
-        this.addSystemChat(room, `${existing.name} reconnected`);
+        this.addSystemChat(room, `${existing.name} returned`);
         await this.save();
         this.broadcastRosterUpdate(room, now);
+        await this.syncDirectory(room);
       }
       return;
     }
 
-    // New player join
     if (room.phase === 'ENDED') {
       this.sendWs(ws, {
         type: 'error',
         code: 'ROOM_ENDED',
-        message: 'This match has already ended.',
+        message: 'This gathering is over.',
       });
       try {
         ws.close(4003, 'Room ended');
@@ -420,12 +509,34 @@ export class GameRoom extends DurableObject<Env> {
       return;
     }
 
-    const activeSeats = this.countActiveSeats(room);
-    if (activeSeats >= GAME_CONSTANTS.MAX_PLAYERS) {
+    if (room.config.isLocked && tokenHash !== room.hostTokenHash) {
+      this.sendWs(ws, { type: 'error', code: 'ROOM_LOCKED', message: 'This table is locked.' });
+      try {
+        ws.close(4006, 'Room locked');
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    if (room.pinHash && tokenHash !== room.hostTokenHash) {
+      const provided = sanitizePin(payload.pin);
+      if (!provided) {
+        this.sendWs(ws, { type: 'error', code: 'PIN_REQUIRED', message: 'PIN required.' });
+        return;
+      }
+      const providedHash = await sha256Hex(provided);
+      if (providedHash !== room.pinHash) {
+        this.sendWs(ws, { type: 'error', code: 'WRONG_PIN', message: 'Incorrect PIN.' });
+        return;
+      }
+    }
+
+    if (this.countActiveSeats(room) >= room.config.maxPlayers) {
       this.sendWs(ws, {
         type: 'error',
         code: 'ROOM_FULL',
-        message: `Room is full (max ${GAME_CONSTANTS.MAX_PLAYERS} players).`,
+        message: `Absolutely no room left at this table (max ${room.config.maxPlayers}).`,
       });
       try {
         ws.close(4002, 'Room full');
@@ -435,29 +546,58 @@ export class GameRoom extends DurableObject<Env> {
       return;
     }
 
+    const playerName = sanitizeName(payload.name);
+    if (!playerName) {
+      this.sendWs(ws, {
+        type: 'error',
+        code: 'NAME_REQUIRED',
+        message: 'Enter your name to join.',
+      });
+      return;
+    }
+
+    // Guard against ghost-entry storage bloat in long-lived rooms
+    if (Object.keys(room.players).length >= 30) {
+      for (const [pid, p] of Object.entries(room.players)) {
+        if (p.left && !p.connected && p.totalWagered === 0) delete room.players[pid];
+      }
+      if (Object.keys(room.players).length >= 40) {
+        this.sendWs(ws, { type: 'error', code: 'ROOM_FULL', message: 'Table reached seat limit.' });
+        return;
+      }
+    }
+
     const playerId = crypto.randomUUID();
     const isFirstCreatorJoin = !room.creatorJoined && tokenHash === room.hostTokenHash;
     if (isFirstCreatorJoin) {
       room.creatorJoined = true;
     }
+    const seatIndex = pickNextSeatIndex(room.players, room.config.maxPlayers);
+    const appearance = sanitizeAppearance(payload.appearance, pickDefaultAppearance(seatIndex));
+
     const player: PlayerState = {
       id: playerId,
       tokenHash,
-      name: sanitizeName(payload.name),
-      color: pickAvailableColor(room.players),
+      name: playerName,
+      seatIndex,
+      appearance,
       balance: room.config.startingCoins,
+      debt: 0,
+      totalCreditReceived: 0,
+      totalDebtRepaid: 0,
+      totalWagered: 0,
+      totalEarnings: 0,
+      processedCreditIds: [],
       connected: true,
       left: false,
       joinedAt: now,
       disconnectedAt: null,
       lastChatAt: 0,
-      lastBets: {},
-      totalWon: 0,
-      totalLost: 0,
+      lastReactionAt: 0,
+      lastRoundNotes: [],
       roundsPlayed: 0,
       roundsWon: 0,
       bestRoundNet: 0,
-      lastRoundNet: 0,
     };
 
     room.players[playerId] = player;
@@ -465,8 +605,7 @@ export class GameRoom extends DurableObject<Env> {
       room.hostId = playerId;
     }
 
-    const attachment: WsAttachment = { playerId, tokenHash };
-    ws.serializeAttachment(attachment);
+    ws.serializeAttachment({ playerId, tokenHash } satisfies WsAttachment);
 
     this.addSystemChat(room, `${player.name} joined the table`);
     await this.save();
@@ -479,27 +618,38 @@ export class GameRoom extends DurableObject<Env> {
     });
 
     this.broadcastRosterUpdate(room, now, playerId);
+    await this.syncDirectory(room);
+  }
+
+  private async handleAppearanceUpdate(
+    room: StoredRoom,
+    player: PlayerState,
+    rawAppearance: Partial<PlayerAppearance>
+  ): Promise<void> {
+    const now = Date.now();
+    const prev = this.lastAppearanceAt.get(player.id) ?? 0;
+    if (now - prev < 350) return;
+    this.lastAppearanceAt.set(player.id, now);
+    player.appearance = sanitizeAppearance(rawAppearance, player.appearance);
+    await this.save();
+    this.broadcastRosterUpdate(room, now);
   }
 
   private async handleDisconnect(ws: WebSocket): Promise<void> {
     const attachment = this.getAttachment(ws);
     if (!attachment) return;
-
     const room = await this.ensureLoaded();
     if (!room) return;
-
     const player = room.players[attachment.playerId];
     if (!player) return;
 
-    // Only mark disconnected if no other open socket belongs to this player
     const remainingOpen = this.ctx.getWebSockets().filter(sock => {
       if (sock === ws) return false;
       const att = this.getAttachment(sock);
       return att?.playerId === player.id;
     });
-    if (remainingOpen.length > 0) return;
+    if (remainingOpen.length > 0 || !player.connected) return;
 
-    if (!player.connected) return;
     player.connected = false;
     player.disconnectedAt = Date.now();
     room.readyPlayerIds = room.readyPlayerIds.filter(id => id !== player.id);
@@ -507,8 +657,8 @@ export class GameRoom extends DurableObject<Env> {
     this.addSystemChat(room, `${player.name} disconnected`);
     await this.save();
     this.broadcastRosterUpdate(room, Date.now());
+    await this.syncDirectory(room);
 
-    // If remaining players are all ready during BETTING, proceed immediately
     if (room.phase === 'BETTING') {
       await this.maybeAdvanceIfAllReady(room, Date.now());
     }
@@ -521,12 +671,13 @@ export class GameRoom extends DurableObject<Env> {
     if (room.phase === 'LOBBY') {
       delete room.players[player.id];
       delete room.bets[player.id];
+      delete room.notes[player.id];
       room.readyPlayerIds = room.readyPlayerIds.filter(id => id !== player.id);
     } else {
-      // Refund pending unrolled bets during BETTING so leaving feels fair
       if (room.phase === 'BETTING' && room.bets[player.id]) {
         player.balance += sumBets(room.bets[player.id]);
         delete room.bets[player.id];
+        delete room.notes[player.id];
       }
       player.connected = false;
       player.left = true;
@@ -534,14 +685,13 @@ export class GameRoom extends DurableObject<Env> {
       room.readyPlayerIds = room.readyPlayerIds.filter(id => id !== player.id);
     }
 
-    // Transfer host immediately if leaving player was host
     if (room.hostId === player.id) {
       const nextHost = Object.values(room.players)
         .filter(p => !p.left && p.connected)
         .sort((a, b) => a.joinedAt - b.joinedAt)[0];
       if (nextHost) {
         room.hostId = nextHost.id;
-        this.addSystemChat(room, `${nextHost.name} is now the host`);
+        this.addSystemChat(room, `${nextHost.name} is now host`);
       } else {
         room.hostId = '';
       }
@@ -558,6 +708,7 @@ export class GameRoom extends DurableObject<Env> {
     }
 
     this.broadcastRosterUpdate(room, now);
+    await this.syncDirectory(room);
     if (room.phase === 'BETTING') {
       await this.maybeAdvanceIfAllReady(room, now);
     }
@@ -565,27 +716,91 @@ export class GameRoom extends DurableObject<Env> {
 
   // ── Room Controls ────────────────────────────────────────
 
+  private async handleKickPlayer(room: StoredRoom, host: PlayerState, targetId: string): Promise<void> {
+    if (room.hostId !== host.id) {
+      this.sendToPlayer(host.id, { type: 'error', code: 'NOT_HOST', message: 'Host only.' });
+      return;
+    }
+    if (!targetId || targetId === host.id) return;
+    const target = room.players[targetId];
+    if (!target) return;
+
+    const targetName = target.name;
+    room.kickedTokenHashes.push(target.tokenHash);
+    if (room.kickedTokenHashes.length > 50) room.kickedTokenHashes.shift();
+
+    // Notify and close target sockets
+    for (const sock of this.ctx.getWebSockets()) {
+      const att = this.getAttachment(sock);
+      if (att?.playerId === target.id) {
+        this.sendWs(sock, { type: 'error', code: 'KICKED', message: 'Removed by host.' });
+        try {
+          sock.close(4005, 'Kicked');
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    if (room.phase === 'LOBBY') {
+      delete room.players[target.id];
+      delete room.bets[target.id];
+      delete room.notes[target.id];
+    } else {
+      if (room.phase === 'BETTING' && room.bets[target.id]) {
+        target.balance += sumBets(room.bets[target.id]);
+        delete room.bets[target.id];
+        delete room.notes[target.id];
+      }
+      target.connected = false;
+      target.left = true;
+      target.disconnectedAt = Date.now();
+    }
+    room.readyPlayerIds = room.readyPlayerIds.filter(id => id !== target.id);
+    this.addSystemChat(room, `${targetName} was removed`);
+    await this.save();
+    this.broadcastTableNotes(room);
+    this.broadcastRosterUpdate(room, Date.now());
+    await this.syncDirectory(room);
+    if (room.phase === 'BETTING') {
+      await this.maybeAdvanceIfAllReady(room, Date.now());
+    }
+  }
+
   private async handleUpdateConfig(
     room: StoredRoom,
     player: PlayerState,
-    rawConfig: Partial<RoomConfig>
+    rawConfig: Partial<RoomConfig> & { pin?: string }
   ): Promise<void> {
     if (room.phase !== 'LOBBY') {
-      this.sendToPlayer(player.id, { type: 'error', code: 'LOCKED', message: 'Settings can only be changed in the lobby.' });
+      this.sendToPlayer(player.id, { type: 'error', code: 'LOCKED', message: 'Settings locked after start.' });
       return;
     }
     if (room.hostId !== player.id) {
-      this.sendToPlayer(player.id, { type: 'error', code: 'NOT_HOST', message: 'Only the host can change table settings.' });
+      this.sendToPlayer(player.id, { type: 'error', code: 'NOT_HOST', message: 'Host only.' });
       return;
     }
-
-    const updated = sanitizeConfig(rawConfig, room.config);
+    const now = Date.now();
+    if (now - this.lastConfigAt < 250) return;
+    this.lastConfigAt = now;
+    if (typeof rawConfig?.pin === 'string') {
+      const cleaned = sanitizePin(rawConfig.pin);
+      room.pinHash = cleaned ? await sha256Hex(cleaned) : null;
+    }
+    const updated = sanitizeConfig({ ...rawConfig, hasPin: Boolean(room.pinHash) }, room.config);
+    const activeCount = this.countActiveSeats(room);
+    if (updated.maxPlayers < activeCount) {
+      updated.maxPlayers = Math.min(GAME_CONSTANTS.MAX_PLAYERS, activeCount);
+    }
     room.config = updated;
-    // Update seated players' starting balance to stay synced in lobby
     for (const p of Object.values(room.players)) {
       p.balance = updated.startingCoins;
+      p.debt = 0;
+      p.totalCreditReceived = 0;
+      p.totalDebtRepaid = 0;
     }
     await this.save();
+    await this.syncDirectory(room);
     this.broadcastSnapshots(room, Date.now());
   }
 
@@ -605,7 +820,7 @@ export class GameRoom extends DurableObject<Env> {
       this.sendToPlayer(player.id, {
         type: 'error',
         code: 'HOST_GRACE',
-        message: `You can claim host in ${waitSec}s if they don't reconnect.`,
+        message: `Host can be claimed in ${waitSec}s if they do not return.`,
       });
       return;
     }
@@ -627,8 +842,11 @@ export class GameRoom extends DurableObject<Env> {
     const durationMs = room.config.durationMinutes * 60 * 1000;
     room.matchStartedAt = now;
     room.matchEndsAt = now + durationMs;
+    room.disclosureSeed = `${room.code}:${now}`;
     room.round = 0;
+    room.settledRounds = [];
     room.history = [];
+    room.matchNotesArchive = [];
     room.lastResults = null;
     room.lastCounts = null;
     room.diceResults = null;
@@ -642,29 +860,34 @@ export class GameRoom extends DurableObject<Env> {
 
     for (const p of Object.values(room.players)) {
       p.balance = room.config.startingCoins;
-      p.lastBets = {};
-      p.totalWon = 0;
-      p.totalLost = 0;
+      p.debt = 0;
+      p.totalCreditReceived = 0;
+      p.totalDebtRepaid = 0;
+      p.totalWagered = 0;
+      p.totalEarnings = 0;
+      p.processedCreditIds = [];
+      p.lastRoundNotes = [];
       p.roundsPlayed = 0;
       p.roundsWon = 0;
       p.bestRoundNet = 0;
-      p.lastRoundNet = 0;
     }
 
     this.addSystemChat(room, `Match started · ${room.config.durationMinutes} min`);
     await this.startBettingRound(room, now);
+    await this.syncDirectory(room);
   }
 
   private async handleRematch(room: StoredRoom, player: PlayerState): Promise<void> {
     if (room.phase !== 'ENDED') return;
     if (room.hostId !== player.id) {
-      this.sendToPlayer(player.id, { type: 'error', code: 'NOT_HOST', message: 'Only the host can return to the lobby.' });
+      this.sendToPlayer(player.id, { type: 'error', code: 'NOT_HOST', message: 'Only the host can start a rematch.' });
       return;
     }
 
     const now = Date.now();
     room.phase = 'LOBBY';
     room.round = 0;
+    room.settledRounds = [];
     room.matchStartedAt = null;
     room.matchEndsAt = null;
     room.phaseStartedAt = now;
@@ -674,6 +897,8 @@ export class GameRoom extends DurableObject<Env> {
     room.emptyRounds = 0;
     room.endReason = null;
     room.bets = {};
+    room.notes = {};
+    room.matchNotesArchive = [];
     room.readyPlayerIds = [];
     room.diceResults = null;
     room.diceCounts = null;
@@ -684,25 +909,28 @@ export class GameRoom extends DurableObject<Env> {
     room.history = [];
     room.expiresAt = now + GAME_CONSTANTS.LOBBY_TTL_MS;
 
-    // Remove players who explicitly left or disconnected long ago
     for (const [pid, p] of Object.entries(room.players)) {
       if (p.left && !p.connected) {
         delete room.players[pid];
         continue;
       }
       p.balance = room.config.startingCoins;
-      p.lastBets = {};
-      p.totalWon = 0;
-      p.totalLost = 0;
+      p.debt = 0;
+      p.totalCreditReceived = 0;
+      p.totalDebtRepaid = 0;
+      p.totalWagered = 0;
+      p.totalEarnings = 0;
+      p.processedCreditIds = [];
+      p.lastRoundNotes = [];
       p.roundsPlayed = 0;
       p.roundsWon = 0;
       p.bestRoundNet = 0;
-      p.lastRoundNet = 0;
     }
 
-    this.addSystemChat(room, 'Back in lobby for a rematch');
+    this.addSystemChat(room, 'Table reset for another match');
     await this.save();
     await this.ctx.storage.setAlarm(room.expiresAt);
+    await this.syncDirectory(room);
     this.broadcastSnapshots(room, now);
   }
 
@@ -714,18 +942,17 @@ export class GameRoom extends DurableObject<Env> {
       bettingMs + GAME_CONSTANTS.LOCKED_MS + GAME_CONSTANTS.ROLLING_MS + GAME_CONSTANTS.PAYOUT_MS;
     const connectedCount = Object.values(room.players).filter(p => p.connected && !p.left).length;
 
-    if (connectedCount === 0) {
-      room.emptyRounds += 1;
-    } else {
-      room.emptyRounds = 0;
-    }
-
+    room.emptyRounds = connectedCount === 0 ? room.emptyRounds + 1 : 0;
     room.round += 1;
+    room.currentRoundSeed = generateRoundSeed();
+    room.currentRoundCommit = await sha256Hex(room.currentRoundSeed);
+    room.revealedRoundSeed = null;
     room.phase = 'BETTING';
     room.phaseStartedAt = now;
     room.phaseEndsAt = now + bettingMs;
     room.rollStartedAt = null;
     room.bets = {};
+    room.notes = {};
     room.readyPlayerIds = [];
     room.payouts = null;
     room.diceResults = null;
@@ -750,10 +977,12 @@ export class GameRoom extends DurableObject<Env> {
   }
 
   private async transitionToRolling(room: StoredRoom, now: number): Promise<void> {
-    const results = rollDice();
+    const seed = room.currentRoundSeed || generateRoundSeed();
+    const results = room.currentRoundSeed ? await rollDiceFromSeed(seed) : rollDice();
     const counts = countDice(results);
     const allUnique = isAllUnique(results);
 
+    room.revealedRoundSeed = seed;
     room.phase = 'ROLLING';
     room.phaseStartedAt = now;
     room.rollStartedAt = now;
@@ -768,35 +997,54 @@ export class GameRoom extends DurableObject<Env> {
   }
 
   private async transitionToPayout(room: StoredRoom, now: number): Promise<void> {
+    // Idempotency guard: prevent duplicate settlement or double debt repayment
+    if (room.settledRounds.includes(room.round)) {
+      return;
+    }
+    room.settledRounds.push(room.round);
+
     const results = room.diceResults ?? rollDice();
     const { counts, allUnique, payouts, biggestWin } = calculateRoundPayouts(room.bets, room.players, results);
+
+    // Archive confirmed wager notes for deterministic final disclosure (no owner stored!)
+    for (const playerNotes of Object.values(room.notes)) {
+      for (const note of playerNotes) {
+        room.matchNotesArchive.push({ number: note.number, denomination: note.denomination });
+      }
+    }
+    if (room.matchNotesArchive.length > MAX_ARCHIVE_NOTES) {
+      room.matchNotesArchive = room.matchNotesArchive.slice(-MAX_ARCHIVE_NOTES);
+    }
 
     for (const [playerId, playerBets] of Object.entries(room.bets)) {
       const player = room.players[playerId];
       if (!player) continue;
       const betTotal = sumBets(playerBets);
       if (betTotal <= 0) continue;
-      player.lastBets = { ...playerBets };
+
+      const noteList = room.notes[playerId] ?? [];
+      player.lastRoundNotes = noteList.map(n => ({ number: n.number, denomination: n.denomination }));
       player.roundsPlayed += 1;
+      player.totalWagered += betTotal;
 
       const summary = payouts[playerId];
       if (summary) {
-        player.balance += summary.credited;
-        player.lastRoundNet = summary.net;
+        const applied = applyCreditRepayment(player.balance, player.debt, summary.incomingEarnings);
+        player.debt = applied.newDebt;
+        player.totalDebtRepaid += applied.repayment;
+        player.balance = applied.newBalance;
+        player.totalEarnings += summary.incomingEarnings;
+
+        // Sync final authoritative numbers back onto summary
+        summary.debtRepaid = applied.repayment;
+        summary.creditedToBalance = applied.remainingEarnings;
+        summary.debtAfter = applied.newDebt;
+        summary.balanceAfter = applied.newBalance;
+
         if (summary.net > 0) {
-          player.totalWon += summary.net;
           player.roundsWon += 1;
           if (summary.net > player.bestRoundNet) player.bestRoundNet = summary.net;
-        } else if (summary.net < 0) {
-          player.totalLost += Math.abs(summary.net);
         }
-      }
-    }
-
-    // Clear lastRoundNet for players who sat out this round
-    for (const [playerId, player] of Object.entries(room.players)) {
-      if (!payouts[playerId]) {
-        player.lastRoundNet = 0;
       }
     }
 
@@ -816,6 +1064,8 @@ export class GameRoom extends DurableObject<Env> {
       results,
       counts,
       allUnique,
+      commitHash: room.currentRoundCommit,
+      revealedSeed: room.revealedRoundSeed,
       biggestWin,
     });
     if (room.history.length > GAME_CONSTANTS.ROUND_HISTORY_LIMIT) {
@@ -836,50 +1086,105 @@ export class GameRoom extends DurableObject<Env> {
     room.endReason = reason;
     room.expiresAt = now + GAME_CONSTANTS.ENDED_TTL_MS;
 
-    this.addSystemChat(room, reason === 'time' ? 'Time is up — Final standings!' : 'Match ended (table empty)');
+    this.addSystemChat(room, reason === 'time' ? 'Match complete — all notes revealed.' : 'Match ended (table empty).');
     await this.save();
     await this.ctx.storage.setAlarm(room.expiresAt);
+    await this.syncDirectory(room);
     this.broadcastSnapshots(room, now);
   }
 
-  // ── Betting ──────────────────────────────────────────────
+  // ── Betting & Physical Note Creation ─────────────────────
+
+  private syncPlayerBetMapFromNotes(room: StoredRoom, playerId: string): void {
+    const notes = room.notes[playerId] ?? [];
+    if (notes.length === 0) {
+      delete room.notes[playerId];
+      delete room.bets[playerId];
+      return;
+    }
+    const map: Record<number, number> = {};
+    for (const n of notes) {
+      map[n.number] = (map[n.number] || 0) + n.denomination;
+    }
+    room.bets[playerId] = map;
+  }
 
   private async handlePlaceBet(
     room: StoredRoom,
     player: PlayerState,
     rawNum: number,
-    rawAmount: number
+    rawDenom: number
   ): Promise<void> {
     if (room.phase !== 'BETTING') {
       this.sendToPlayer(player.id, { type: 'error', code: 'BETTING_CLOSED', message: 'Betting is closed for this round.' });
       return;
     }
-    if (!isValidDieNumber(rawNum) || !isValidBetAmount(rawAmount)) {
-      this.sendToPlayer(player.id, { type: 'error', code: 'INVALID_BET', message: 'Invalid bet selection or amount.' });
+    if (!isValidDieNumber(rawNum) || !isValidDenomination(rawDenom)) {
+      this.sendToPlayer(player.id, { type: 'error', code: 'INVALID_BET', message: 'Invalid number or note denomination.' });
       return;
     }
-    if (!room.config.allowDebt && player.balance < rawAmount) {
-      this.sendToPlayer(player.id, { type: 'error', code: 'INSUFFICIENT_FUNDS', message: 'Not enough coins for that chip.' });
+    if (player.balance < rawDenom) {
+      const hint =
+        player.balance === 0 && room.config.creditLimit > player.totalCreditReceived
+          ? 'Balance is ₹0. Request credit to keep playing.'
+          : 'Not enough balance for this note.';
+      this.sendToPlayer(player.id, { type: 'error', code: 'INSUFFICIENT_FUNDS', message: hint });
       return;
     }
 
-    if (!room.bets[player.id]) room.bets[player.id] = {};
-    const existing = room.bets[player.id][rawNum] || 0;
-    if (existing + rawAmount > GAME_CONSTANTS.MAX_BET_PER_CELL) {
+    const existingNotes = room.notes[player.id] ?? [];
+    if (existingNotes.length >= GAME_CONSTANTS.MAX_NOTES_PER_PLAYER_ROUND) {
       this.sendToPlayer(player.id, {
         type: 'error',
-        code: 'BET_CAP',
-        message: `Max bet per number is ${GAME_CONSTANTS.MAX_BET_PER_CELL.toLocaleString()}.`,
+        code: 'NOTE_CAP',
+        message: `Max ${GAME_CONSTANTS.MAX_NOTES_PER_PLAYER_ROUND} notes per round.`,
       });
       return;
     }
 
-    room.bets[player.id][rawNum] = existing + rawAmount;
-    player.balance -= rawAmount;
+    const cellCurrent = room.bets[player.id]?.[rawNum] || 0;
+    if (cellCurrent + rawDenom > GAME_CONSTANTS.MAX_BET_PER_CELL) {
+      this.sendToPlayer(player.id, {
+        type: 'error',
+        code: 'BET_CAP',
+        message: `Maximum ₹${GAME_CONSTANTS.MAX_BET_PER_CELL.toLocaleString('en-IN')} per number.`,
+      });
+      return;
+    }
+
+    const onCellCount = existingNotes.filter(n => n.number === rawNum).length;
+    const note = createWagerNote(rawNum, rawDenom as Denomination, onCellCount);
+    existingNotes.push(note);
+    room.notes[player.id] = existingNotes;
+    this.syncPlayerBetMapFromNotes(room, player.id);
+
+    player.balance -= rawDenom;
     room.readyPlayerIds = room.readyPlayerIds.filter(id => id !== player.id);
 
     await this.save();
-    this.broadcastBetState(room);
+    // Privacy: balance/debt strictly private to owning player; physical table notes visible to all (no owner info)
+    this.sendPrivateFinance(room, player);
+    this.broadcastTableNotes(room);
+    this.broadcastReadyState(room);
+  }
+
+  private async handleUndoBet(room: StoredRoom, player: PlayerState): Promise<void> {
+    if (room.phase !== 'BETTING') {
+      this.sendToPlayer(player.id, { type: 'error', code: 'BETTING_CLOSED', message: 'Betting is closed.' });
+      return;
+    }
+    const existingNotes = room.notes[player.id];
+    if (!existingNotes || existingNotes.length === 0) return;
+
+    const removed = existingNotes.pop()!;
+    player.balance += removed.denomination;
+    this.syncPlayerBetMapFromNotes(room, player.id);
+    room.readyPlayerIds = room.readyPlayerIds.filter(id => id !== player.id);
+
+    await this.save();
+    this.sendPrivateFinance(room, player);
+    this.broadcastTableNotes(room);
+    this.broadcastReadyState(room);
   }
 
   private async handleRemoveBet(room: StoredRoom, player: PlayerState, rawNum: number): Promise<void> {
@@ -888,19 +1193,26 @@ export class GameRoom extends DurableObject<Env> {
       return;
     }
     if (!isValidDieNumber(rawNum)) return;
+    const existingNotes = room.notes[player.id];
+    if (!existingNotes || existingNotes.length === 0) return;
 
-    const current = room.bets[player.id]?.[rawNum] || 0;
-    if (current <= 0) return;
-
-    delete room.bets[player.id][rawNum];
-    if (Object.keys(room.bets[player.id]).length === 0) {
-      delete room.bets[player.id];
+    const kept = [];
+    let refund = 0;
+    for (const note of existingNotes) {
+      if (note.number === rawNum) refund += note.denomination;
+      else kept.push(note);
     }
-    player.balance += current;
+    if (refund <= 0) return;
+
+    room.notes[player.id] = kept;
+    this.syncPlayerBetMapFromNotes(room, player.id);
+    player.balance += refund;
     room.readyPlayerIds = room.readyPlayerIds.filter(id => id !== player.id);
 
     await this.save();
-    this.broadcastBetState(room);
+    this.sendPrivateFinance(room, player);
+    this.broadcastTableNotes(room);
+    this.broadcastReadyState(room);
   }
 
   private async handleClearBets(room: StoredRoom, player: PlayerState): Promise<void> {
@@ -908,18 +1220,18 @@ export class GameRoom extends DurableObject<Env> {
       this.sendToPlayer(player.id, { type: 'error', code: 'BETTING_CLOSED', message: 'Betting is closed.' });
       return;
     }
-    const existing = room.bets[player.id];
-    if (!existing) return;
-
-    const refund = sumBets(existing);
+    const refund = sumBets(room.bets[player.id]);
     if (refund <= 0) return;
 
+    delete room.notes[player.id];
     delete room.bets[player.id];
     player.balance += refund;
     room.readyPlayerIds = room.readyPlayerIds.filter(id => id !== player.id);
 
     await this.save();
-    this.broadcastBetState(room);
+    this.sendPrivateFinance(room, player);
+    this.broadcastTableNotes(room);
+    this.broadcastReadyState(room);
   }
 
   private async handleRepeatBets(room: StoredRoom, player: PlayerState): Promise<void> {
@@ -927,44 +1239,116 @@ export class GameRoom extends DurableObject<Env> {
       this.sendToPlayer(player.id, { type: 'error', code: 'BETTING_CLOSED', message: 'Betting is closed.' });
       return;
     }
-    const lastEntries = Object.entries(player.lastBets || {}).filter(([, amt]) => amt > 0);
-    if (lastEntries.length === 0) {
-      this.sendToPlayer(player.id, { type: 'error', code: 'NO_LAST_BET', message: 'No previous round bets to repeat.' });
+    if (!player.lastRoundNotes || player.lastRoundNotes.length === 0) {
+      this.sendToPlayer(player.id, { type: 'error', code: 'NO_LAST_BET', message: 'No previous round notes to repeat.' });
       return;
     }
-    if (sumBets(room.bets[player.id]) > 0) {
-      this.sendToPlayer(player.id, { type: 'error', code: 'CLEAR_FIRST', message: 'Clear your current bets before repeating.' });
+    if ((room.notes[player.id]?.length ?? 0) > 0) {
+      this.sendToPlayer(player.id, { type: 'error', code: 'CLEAR_FIRST', message: 'Clear current notes before repeating.' });
       return;
     }
 
-    const totalNeeded = sumBets(player.lastBets);
-    if (!room.config.allowDebt && player.balance < totalNeeded) {
+    const totalNeeded = player.lastRoundNotes.reduce((sum, n) => sum + n.denomination, 0);
+    if (player.balance < totalNeeded) {
       this.sendToPlayer(player.id, {
         type: 'error',
         code: 'INSUFFICIENT_FUNDS',
-        message: `Need ${totalNeeded.toLocaleString()} coins to repeat your last bets.`,
+        message: `Need ₹${totalNeeded.toLocaleString('en-IN')} to repeat last round.`,
       });
       return;
     }
 
-    const cloned: Record<number, number> = {};
-    for (const [numStr, amt] of lastEntries) {
-      const num = Number(numStr);
-      if (isValidDieNumber(num) && isValidBetAmount(amt)) {
-        cloned[num] = amt;
-      }
+    const cellCounts: Record<number, number> = {};
+    const newNotes = [];
+    for (const item of player.lastRoundNotes.slice(0, GAME_CONSTANTS.MAX_NOTES_PER_PLAYER_ROUND)) {
+      if (!isValidDieNumber(item.number) || !isValidDenomination(item.denomination)) continue;
+      const layer = cellCounts[item.number] || 0;
+      cellCounts[item.number] = layer + 1;
+      newNotes.push(createWagerNote(item.number as DieValue, item.denomination as Denomination, layer));
     }
-    if (Object.keys(cloned).length === 0) {
-      this.sendToPlayer(player.id, { type: 'error', code: 'NO_LAST_BET', message: 'No previous round bets to repeat.' });
+    if (newNotes.length === 0) {
+      this.sendToPlayer(player.id, { type: 'error', code: 'NO_LAST_BET', message: 'No previous round notes to repeat.' });
       return;
     }
-    room.bets[player.id] = cloned;
-    player.balance -= sumBets(cloned);
+
+    room.notes[player.id] = newNotes;
+    this.syncPlayerBetMapFromNotes(room, player.id);
+    player.balance -= sumBets(room.bets[player.id]);
     room.readyPlayerIds = room.readyPlayerIds.filter(id => id !== player.id);
 
     await this.save();
-    this.broadcastBetState(room);
+    this.sendPrivateFinance(room, player);
+    this.broadcastTableNotes(room);
+    this.broadcastReadyState(room);
   }
+
+  // ── Credit Facility ──────────────────────────────────────
+
+  private async handleCreditRequest(
+    room: StoredRoom,
+    player: PlayerState,
+    rawAmount: unknown,
+    rawRequestId: unknown
+  ): Promise<void> {
+    if (room.phase === 'LOBBY' || room.phase === 'ENDED') {
+      this.sendToPlayer(player.id, { type: 'error', code: 'INVALID_PHASE', message: 'Credit is available only during an active match.' });
+      return;
+    }
+    if (room.config.creditLimit <= 0) {
+      this.sendToPlayer(player.id, { type: 'error', code: 'CREDIT_DISABLED', message: 'Credit is disabled for this table.' });
+      return;
+    }
+    if (typeof rawRequestId !== 'string' || rawRequestId.trim().length < 8 || rawRequestId.length > 64) {
+      this.sendToPlayer(player.id, { type: 'error', code: 'INVALID_REQUEST', message: 'Invalid credit request ID.' });
+      return;
+    }
+    const requestId = rawRequestId.trim();
+    if (player.processedCreditIds.includes(requestId)) {
+      // Idempotent duplicate guard — do not grant twice
+      this.sendPrivateFinance(room, player);
+      return;
+    }
+    if (player.balance !== 0) {
+      this.sendToPlayer(player.id, { type: 'error', code: 'BALANCE_NOT_ZERO', message: 'Credit can only be requested when balance is ₹0.' });
+      return;
+    }
+    if (!isValidCreditAmount(rawAmount)) {
+      this.sendToPlayer(player.id, { type: 'error', code: 'INVALID_AMOUNT', message: 'Invalid credit amount.' });
+      return;
+    }
+
+    const remainingLimit = Math.max(0, room.config.creditLimit - player.totalCreditReceived);
+    if (rawAmount > remainingLimit) {
+      this.sendToPlayer(player.id, {
+        type: 'error',
+        code: 'CREDIT_LIMIT',
+        message: remainingLimit > 0
+          ? `Only ₹${remainingLimit.toLocaleString('en-IN')} credit remaining.`
+          : 'Credit limit reached for this match.',
+      });
+      return;
+    }
+
+    player.balance += rawAmount;
+    player.debt += rawAmount;
+    player.totalCreditReceived += rawAmount;
+    player.processedCreditIds.push(requestId);
+    if (player.processedCreditIds.length > 32) {
+      player.processedCreditIds.shift();
+    }
+
+    await this.save();
+    // Privacy: strictly private update to requester only
+    this.sendPrivateFinance(room, player);
+    this.sendToPlayer(player.id, {
+      type: 'credit:granted',
+      amount: rawAmount,
+      debt: player.debt,
+      balance: player.balance,
+    });
+  }
+
+  // ── Ready, Reactions & Chat ──────────────────────────────
 
   private async handleReadyToggle(room: StoredRoom, player: PlayerState, ready: boolean): Promise<void> {
     if (room.phase !== 'BETTING') return;
@@ -974,7 +1358,7 @@ export class GameRoom extends DurableObject<Env> {
     room.readyPlayerIds = Array.from(set);
 
     await this.save();
-    this.broadcastBetState(room);
+    this.broadcastReadyState(room);
     await this.maybeAdvanceIfAllReady(room, Date.now());
   }
 
@@ -988,7 +1372,26 @@ export class GameRoom extends DurableObject<Env> {
     }
   }
 
-  // ── Chat ─────────────────────────────────────────────────
+  private async handleReaction(_room: StoredRoom, player: PlayerState, rawReaction: ReactionType): Promise<void> {
+    const now = Date.now();
+    if (!isValidReaction(rawReaction)) return;
+    if (now - player.lastReactionAt < GAME_CONSTANTS.REACTION_COOLDOWN_MS) {
+      this.sendToPlayer(player.id, { type: 'error', code: 'RATE_LIMIT', message: 'Wait a moment before reacting again.' });
+      return;
+    }
+    player.lastReactionAt = now;
+    await this.save();
+    this.broadcastAll({
+      type: 'reaction:event',
+      event: {
+        id: crypto.randomUUID(),
+        playerId: player.id,
+        name: player.name,
+        reaction: rawReaction,
+        timestamp: now,
+      },
+    });
+  }
 
   private async handleChat(room: StoredRoom, player: PlayerState, rawText: unknown): Promise<void> {
     const now = Date.now();
@@ -996,7 +1399,6 @@ export class GameRoom extends DurableObject<Env> {
       this.sendToPlayer(player.id, { type: 'error', code: 'RATE_LIMIT', message: 'Slow down a moment before chatting again.' });
       return;
     }
-
     const text = sanitizeChatText(rawText);
     if (!text) return;
 
@@ -1005,7 +1407,6 @@ export class GameRoom extends DurableObject<Env> {
       id: crypto.randomUUID(),
       playerId: player.id,
       name: player.name,
-      color: player.color,
       text,
       timestamp: now,
     };
@@ -1013,7 +1414,6 @@ export class GameRoom extends DurableObject<Env> {
     if (room.chat.length > GAME_CONSTANTS.CHAT_HISTORY_LIMIT) {
       room.chat.shift();
     }
-
     await this.save();
     this.broadcastAll({ type: 'chat:message', message: msg });
   }
@@ -1023,7 +1423,6 @@ export class GameRoom extends DurableObject<Env> {
       id: crypto.randomUUID(),
       playerId: null,
       name: 'Table',
-      color: null,
       text,
       timestamp: Date.now(),
       system: true,
@@ -1034,7 +1433,7 @@ export class GameRoom extends DurableObject<Env> {
     }
   }
 
-  // ── Snapshots & Broadcasts ───────────────────────────────
+  // ── Snapshots & Privacy-Safe Broadcasts ──────────────────
 
   private countActiveSeats(room: StoredRoom): number {
     const now = Date.now();
@@ -1043,6 +1442,30 @@ export class GameRoom extends DurableObject<Env> {
       if (p.connected) return true;
       return p.disconnectedAt !== null && now - p.disconnectedAt < GAME_CONSTANTS.INACTIVE_SEAT_GRACE_MS;
     }).length;
+  }
+
+  private buildPrivateFinance(room: StoredRoom, player: PlayerState) {
+    return {
+      balance: player.balance,
+      debt: player.debt,
+      creditReceived: player.totalCreditReceived,
+      creditRepaid: player.totalDebtRepaid,
+      creditLimit: room.config.creditLimit,
+      totalWagered: player.totalWagered,
+      totalEarnings: player.totalEarnings,
+      bets: room.bets[player.id] ?? {},
+      notes: room.notes[player.id] ?? [],
+      lastRoundNotes: player.lastRoundNotes ?? [],
+      lastPayout: room.phase === 'PAYOUT' ? (room.payouts?.[player.id] ?? null) : null,
+    };
+  }
+
+  private buildFinalDisclosure(room: StoredRoom): FinalDisclosure {
+    return {
+      leaderboard: buildLeaderboard(room.players, room.config.startingCoins),
+      highlights: buildMatchHighlights(room.history),
+      mixedNotesByRegion: buildDisclosedMixedNotes(room.matchNotesArchive, room.disclosureSeed),
+    };
   }
 
   private buildSnapshot(room: StoredRoom, forPlayerId: string, now: number): RoomSnapshot {
@@ -1054,6 +1477,16 @@ export class GameRoom extends DurableObject<Env> {
         : null;
 
     const showCurrentRoll = room.phase === 'ROLLING' || room.phase === 'PAYOUT';
+    // Strip private win info from round history during active play
+    const publicHistory: PublicRoundHistoryEntry[] = room.history.map(h => ({
+      round: h.round,
+      timestamp: h.timestamp,
+      results: h.results,
+      counts: h.counts,
+      allUnique: h.allUnique,
+      commitHash: h.commitHash ?? null,
+      revealedSeed: h.revealedSeed ?? null,
+    }));
 
     return {
       code: room.code,
@@ -1069,27 +1502,93 @@ export class GameRoom extends DurableObject<Env> {
       rollStartedAt: room.rollStartedAt,
       isFinalRound: room.isFinalRound,
       endReason: room.endReason,
-      players: toPublicPlayers(room.players, room.bets, room.hostId, room.readyPlayerIds),
-      bets: room.bets,
+      players: toPublicPlayers(room.players, room.hostId, room.readyPlayerIds),
       readyPlayerIds: room.readyPlayerIds,
       myPlayerId: forPlayerId,
-      myBalance: player?.balance ?? 0,
-      myLastBets: player?.lastBets ?? {},
+      myFinance: player
+        ? this.buildPrivateFinance(room, player)
+        : {
+            balance: 0,
+            debt: 0,
+            creditReceived: 0,
+            creditRepaid: 0,
+            creditLimit: room.config.creditLimit,
+            totalWagered: 0,
+            totalEarnings: 0,
+            bets: {},
+            notes: [],
+            lastRoundNotes: [],
+            lastPayout: null,
+          },
+      tableNotes: this.buildAnonymousTableNotes(room),
+      roundCommitHash: room.currentRoundCommit,
+      revealedRoundSeed: room.revealedRoundSeed,
       diceResults: showCurrentRoll ? room.diceResults : room.lastResults,
       diceCounts: showCurrentRoll ? room.diceCounts : room.lastCounts,
       allUnique: showCurrentRoll ? room.allUnique : (room.history[room.history.length - 1]?.allUnique ?? false),
-      payouts: room.phase === 'PAYOUT' ? room.payouts : null,
-      history: room.history,
+      history: publicHistory,
       chat: room.chat,
-      leaderboard: buildLeaderboard(room.players, room.config.startingCoins),
-      highlights: buildMatchHighlights(room.history),
       hostCanBeClaimedAt,
+      finalDisclosure: room.phase === 'ENDED' ? this.buildFinalDisclosure(room) : null,
       durations: {
         lockedMs: GAME_CONSTANTS.LOCKED_MS,
         rollingMs: GAME_CONSTANTS.ROLLING_MS,
         payoutMs: GAME_CONSTANTS.PAYOUT_MS,
       },
     };
+  }
+
+  /** Anonymous physical notes placed on the board (zero owner/balance/debt exposure). */
+  private buildAnonymousTableNotes(room: StoredRoom) {
+    const cellLayer: Record<number, number> = {};
+    const flat: Array<{
+      id: string;
+      number: DieValue;
+      denomination: Denomination;
+      offsetX: number;
+      offsetZ: number;
+      rotation: number;
+      layer: number;
+    }> = [];
+    for (const notes of Object.values(room.notes)) {
+      for (const n of notes) {
+        const layer = cellLayer[n.number] || 0;
+        cellLayer[n.number] = layer + 1;
+        flat.push({
+          id: n.id,
+          number: n.number,
+          denomination: n.denomination,
+          offsetX: n.offsetX,
+          offsetZ: n.offsetZ,
+          rotation: n.rotation,
+          layer,
+        });
+      }
+    }
+    flat.sort((a, b) => a.number - b.number || a.layer - b.layer || a.id.localeCompare(b.id));
+    return flat;
+  }
+
+  private broadcastTableNotes(room: StoredRoom): void {
+    this.broadcastAll({
+      type: 'table:notes',
+      tableNotes: this.buildAnonymousTableNotes(room),
+    });
+  }
+
+  private sendPrivateFinance(room: StoredRoom, player: PlayerState): void {
+    this.sendToPlayer(player.id, {
+      type: 'finance:update',
+      myFinance: this.buildPrivateFinance(room, player),
+    });
+  }
+
+  private broadcastReadyState(room: StoredRoom): void {
+    this.broadcastAll({
+      type: 'ready:update',
+      readyPlayerIds: room.readyPlayerIds,
+      players: toPublicPlayers(room.players, room.hostId, room.readyPlayerIds),
+    });
   }
 
   private broadcastSnapshots(room: StoredRoom, now: number): void {
@@ -1103,28 +1602,13 @@ export class GameRoom extends DurableObject<Env> {
     }
   }
 
-  private broadcastBetState(room: StoredRoom): void {
-    const publicPlayers = toPublicPlayers(room.players, room.bets, room.hostId, room.readyPlayerIds);
-    for (const ws of this.ctx.getWebSockets()) {
-      const att = this.getAttachment(ws);
-      if (!att || !room.players[att.playerId]) continue;
-      this.sendWs(ws, {
-        type: 'bets:update',
-        bets: room.bets,
-        readyPlayerIds: room.readyPlayerIds,
-        players: publicPlayers,
-        myBalance: room.players[att.playerId].balance,
-      });
-    }
-  }
-
   private broadcastRosterUpdate(room: StoredRoom, now: number, excludePlayerId?: string): void {
     const host = room.players[room.hostId];
     const hostCanBeClaimedAt =
       host && !host.connected && host.disconnectedAt !== null
         ? host.disconnectedAt + GAME_CONSTANTS.HOST_CLAIM_GRACE_MS
         : null;
-    const publicPlayers = toPublicPlayers(room.players, room.bets, room.hostId, room.readyPlayerIds);
+    const publicPlayers = toPublicPlayers(room.players, room.hostId, room.readyPlayerIds);
     const lastChat = room.chat[room.chat.length - 1] ?? null;
 
     for (const ws of this.ctx.getWebSockets()) {
@@ -1138,7 +1622,6 @@ export class GameRoom extends DurableObject<Env> {
         hostCanBeClaimedAt,
         players: publicPlayers,
         readyPlayerIds: room.readyPlayerIds,
-        bets: room.bets,
         systemMessage: lastChat?.system ? lastChat : null,
       });
     }

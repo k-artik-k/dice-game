@@ -1,0 +1,1271 @@
+import {
+  CURRENCY_META,
+  DENOMINATIONS,
+  GAME_CONSTANTS,
+  REACTIONS,
+  REACTION_LABELS,
+  SHIRT_COLORS,
+  TABLE_LAYOUTS,
+  TABLE_LAYOUT_LABELS,
+  TROUSER_COLORS,
+  type Denomination,
+  type TableLayout,
+} from '../config.ts';
+import { renderCharacterPreviewSvg, renderHeader, renderLayoutIconSvg } from '../components/brand.ts';
+import { renderCustomQrSvg } from '../lib/qr.ts';
+import {
+  copyToClipboard,
+  escapeHtml,
+  formatRupees,
+  getAppearance,
+  getPlayerName,
+  getSessionToken,
+  setAppearance,
+  setPlayerName,
+} from '../lib/session.ts';
+import { showToast } from '../lib/toast.ts';
+import { tabletopAudio } from '../game/ambient-audio.ts';
+import { TabletopScene } from '../game/tabletop-scene.ts';
+import { renderErrorPage, type ErrorKind } from './error-pages.ts';
+import type { ChatMessage, DieValue, LeaderboardEntry, ReactionEvent, RoomSnapshot } from '../../../src/types.ts';
+
+const PHASE_LABELS: Record<string, string> = {
+  LOBBY: 'Waiting',
+  BETTING: 'Betting',
+  LOCKED: 'Locked',
+  ROLLING: 'Rolling',
+  PAYOUT: 'Payout',
+  ENDED: 'Finished',
+};
+
+function formatClock(ms: number): string {
+  const sec = Math.max(0, Math.ceil(ms / 1000));
+  return `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
+}
+
+function downloadStandingsPng(roomCode: string, entries: LeaderboardEntry[], totalRounds: number): void {
+  const rowH = 44;
+  const w = 920;
+  const h = 140 + entries.length * rowH + 40;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = '#FAF7F2';
+  ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = '#2C1B12';
+  ctx.fillRect(0, 0, w, 82);
+
+  ctx.fillStyle = '#FAF7F2';
+  ctx.font = '700 30px "Bitter", Georgia, serif';
+  ctx.fillText(`Dice Game · ${roomCode}`, 32, 48);
+  ctx.font = '600 16px "IBM Plex Sans", sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText(`${totalRounds} rounds`, w - 32, 46);
+
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#544236';
+  ctx.font = '700 13px "IBM Plex Sans", sans-serif';
+  const cols = [
+    ['#', 32], ['PLAYER', 76], ['BALANCE', 360], ['WAGERED', 485], ['EARNINGS', 610], ['DEBT', 725], ['NET', 830],
+  ] as const;
+  for (const [label, x] of cols) ctx.fillText(label, x, 114);
+  ctx.fillStyle = '#2C1B12';
+  ctx.fillRect(28, 124, w - 56, 2);
+
+  entries.forEach((e, idx) => {
+    const y = 158 + idx * rowH;
+    if (idx % 2 === 1) {
+      ctx.fillStyle = '#F1ECE3';
+      ctx.fillRect(28, y - 24, w - 56, rowH);
+    }
+    ctx.font = '700 16px "IBM Plex Sans", sans-serif';
+    ctx.fillStyle = '#221710';
+    ctx.fillText(`#${e.rank}`, 32, y);
+    ctx.fillText(e.name, 76, y);
+    ctx.font = '500 15px "IBM Plex Sans", sans-serif';
+    ctx.fillText(formatRupees(e.finalBalance), 360, y);
+    ctx.fillText(formatRupees(e.totalWagered), 485, y);
+    ctx.fillText(formatRupees(e.totalEarnings), 610, y);
+    ctx.fillText(formatRupees(e.remainingDebt), 725, y);
+    ctx.font = '700 15px "IBM Plex Sans", sans-serif';
+    ctx.fillStyle = e.netResult > 0 ? '#33593E' : e.netResult < 0 ? '#8F2D24' : '#221710';
+    ctx.fillText(`${e.netResult > 0 ? '+' : ''}${formatRupees(e.netResult)}`, 830, y);
+  });
+
+  const a = document.createElement('a');
+  a.download = `dice-game-${roomCode}.png`;
+  a.href = canvas.toDataURL('image/png');
+  a.click();
+}
+
+export function mountPlayPage(
+  roomCode: string,
+  navigate: (path: string, replace?: boolean) => void
+): { element: HTMLElement; cleanup: () => void } {
+  const root = document.createElement('div');
+  let disposed = false;
+  let ws: WebSocket | null = null;
+  let pingTimer: number | null = null;
+  let reconnectTimer: number | null = null;
+  let reconnectAttempts = 0;
+  let intentionalClose = false;
+  let clockRaf: number | null = null;
+
+  let state: RoomSnapshot | null = null;
+  let clockOffsetMs = 0;
+  let selectedDenom: Denomination = 100;
+  let scene: TabletopScene | null = null;
+  let mountedMode: 'none' | 'name-gate' | 'lobby' | 'game' | 'error' = 'none';
+  let reactionOpen = false;
+  let chatOpen = false;
+  let audioOpen = false;
+  let rollsOpen = false;
+  let lastRoundAudible = -1;
+  let lastRollSfxKey = '';
+  let lastAnnouncedKey = '';
+  let cachedQrUrl = '';
+  let cachedQrSvg = '';
+  let creditModalOpen = false;
+  let enteredPin = '';
+  let pinNeeded = false;
+  let pendingConfirmCell: DieValue | null = null;
+
+  const sessionToken = getSessionToken();
+
+  const send = (payload: unknown): boolean => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      showToast('Reconnecting…', 'info', 1600);
+      return false;
+    }
+    ws.send(JSON.stringify(payload));
+    return true;
+  };
+
+  const announce = (text: string) => {
+    const live = root.querySelector('#sr-live-region') as HTMLElement | null;
+    if (live) live.textContent = text;
+  };
+
+  const destroyScene = () => {
+    if (clockRaf !== null) {
+      cancelAnimationFrame(clockRaf);
+      clockRaf = null;
+    }
+    if (scene) {
+      scene.dispose();
+      scene = null;
+    }
+  };
+
+  const showError = (kind: ErrorKind) => {
+    if (disposed) return;
+    destroyScene();
+    mountedMode = 'error';
+    root.innerHTML = '';
+    root.appendChild(renderErrorPage(kind, navigate));
+  };
+
+  const showNameGate = (requirePin = false, pinErr = '') => {
+    if (disposed) return;
+    destroyScene();
+    pinNeeded = requirePin;
+    mountedMode = 'name-gate';
+    const app = getAppearance();
+    let chosenShirt = app.shirtColor;
+    let chosenTrouser = app.trouserColor;
+
+    root.innerHTML = '';
+    root.appendChild(renderHeader('', path => navigate(path)));
+
+    const main = document.createElement('main');
+    main.className = 'home-minimal';
+    main.innerHTML = `
+      <form class="name-gate-card" id="name-gate-form" novalidate>
+        <h1 class="page-title" style="font-size:1.45rem">Table ${escapeHtml(roomCode)}</h1>
+        <div>
+          <label class="field-label" for="gate-name-input">Your name</label>
+          <input id="gate-name-input" class="text-input" type="text" maxlength="20" value="${escapeHtml(getPlayerName())}" placeholder="Enter your name" required autocomplete="nickname">
+        </div>
+        ${
+          requirePin
+            ? `<div>
+                <label class="field-label" for="gate-pin-input">Room PIN</label>
+                <input id="gate-pin-input" class="text-input" type="text" maxlength="8" placeholder="PIN" value="${escapeHtml(enteredPin)}" required autocomplete="off">
+                ${pinErr ? `<span class="stat-label" style="color:var(--danger);margin-top:0.25rem">${escapeHtml(pinErr)}</span>` : ''}
+              </div>`
+            : ''
+        }
+        <div class="appearance-box">
+          <div class="char-preview-frame" id="gate-preview">${renderCharacterPreviewSvg({ shirtColor: chosenShirt, trouserColor: chosenTrouser })}</div>
+          <div style="display:flex;flex-direction:column;gap:0.6rem">
+            <div>
+              <span class="field-label">Shirt</span>
+              <div class="swatch-row" id="gate-shirts">
+                ${SHIRT_COLORS.map(
+                  c => `<button type="button" class="swatch-btn${c.hex === chosenShirt ? ' selected' : ''}" data-hex="${c.hex}" aria-label="Shirt ${c.label}" style="background:${c.hex}"></button>`
+                ).join('')}
+              </div>
+            </div>
+            <div>
+              <span class="field-label">Trousers</span>
+              <div class="swatch-row" id="gate-trousers">
+                ${TROUSER_COLORS.map(
+                  c => `<button type="button" class="swatch-btn${c.hex === chosenTrouser ? ' selected' : ''}" data-hex="${c.hex}" aria-label="Trousers ${c.label}" style="background:${c.hex}"></button>`
+                ).join('')}
+              </div>
+            </div>
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary">Enter table</button>
+      </form>
+    `;
+
+    const refreshPreview = () => {
+      setAppearance({ shirtColor: chosenShirt, trouserColor: chosenTrouser });
+      (main.querySelector('#gate-preview') as HTMLElement).innerHTML = renderCharacterPreviewSvg({
+        shirtColor: chosenShirt,
+        trouserColor: chosenTrouser,
+      });
+    };
+
+    main.querySelectorAll('#gate-shirts .swatch-btn').forEach(b => {
+      b.addEventListener('click', () => {
+        chosenShirt = (b as HTMLElement).dataset.hex!;
+        main.querySelectorAll('#gate-shirts .swatch-btn').forEach(x => x.classList.toggle('selected', x === b));
+        refreshPreview();
+      });
+    });
+    main.querySelectorAll('#gate-trousers .swatch-btn').forEach(b => {
+      b.addEventListener('click', () => {
+        chosenTrouser = (b as HTMLElement).dataset.hex!;
+        main.querySelectorAll('#gate-trousers .swatch-btn').forEach(x => x.classList.toggle('selected', x === b));
+        refreshPreview();
+      });
+    });
+
+    const nameEl = main.querySelector('#gate-name-input') as HTMLInputElement;
+    const pinEl = main.querySelector('#gate-pin-input') as HTMLInputElement | null;
+    main.querySelector('#name-gate-form')?.addEventListener('submit', e => {
+      e.preventDefault();
+      const val = nameEl.value.trim();
+      if (!val) {
+        showToast('Enter your name', 'error');
+        nameEl.focus();
+        return;
+      }
+      if (requirePin && pinEl) {
+        enteredPin = pinEl.value.trim();
+        if (!enteredPin) {
+          showToast('Enter room PIN', 'error');
+          pinEl.focus();
+          return;
+        }
+      }
+      setPlayerName(val);
+      setAppearance({ shirtColor: chosenShirt, trouserColor: chosenTrouser });
+      connect();
+    });
+
+    root.appendChild(main);
+    (nameEl.value ? pinEl || nameEl : nameEl).focus();
+  };
+
+  const onKeyDown = (ev: KeyboardEvent) => {
+    if (mountedMode !== 'game' || !state) return;
+    const tag = (ev.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+
+    if (ev.key === 'Escape') {
+      reactionOpen = false;
+      chatOpen = false;
+      audioOpen = false;
+      rollsOpen = false;
+      creditModalOpen = false;
+      ['#reaction-strip', '#chat-pop', '#audio-popover', '#rolls-drawer', '#credit-modal'].forEach(sel => {
+        const el = root.querySelector(sel) as HTMLElement | null;
+        if (el) el.hidden = true;
+      });
+      return;
+    }
+
+    const idx = Number(ev.key) - 1;
+    if (ev.key >= '1' && ev.key <= '5' && idx >= 0 && idx < DENOMINATIONS.length) {
+      selectedDenom = DENOMINATIONS[idx];
+      root.querySelectorAll('.denom-btn').forEach(b => {
+        b.classList.toggle('selected', Number((b as HTMLElement).dataset.denom) === selectedDenom);
+      });
+      return;
+    }
+
+    if ((ev.key === 'z' || ev.key === 'Z') && state.phase === 'BETTING') {
+      send({ type: 'bet:undo' });
+    }
+  };
+  window.addEventListener('keydown', onKeyDown);
+
+  // ── Pre-Match Lobby ──────────────────────────────────────
+
+  const renderLobby = () => {
+    if (!state) return;
+    if (mountedMode !== 'lobby') {
+      destroyScene();
+      mountedMode = 'lobby';
+      root.innerHTML = '';
+      root.appendChild(renderHeader('', path => leaveAndGo(path)));
+
+      const main = document.createElement('main');
+      main.className = 'page-wrap wide';
+      main.id = 'lobby-main';
+      root.appendChild(main);
+    }
+
+    const main = root.querySelector('#lobby-main') as HTMLElement;
+    const isHost = state.hostId === state.myPlayerId;
+    const me = state.players.find(p => p.id === state.myPlayerId);
+    const myAppearance = me?.appearance ?? getAppearance();
+    const inviteUrl = `${window.location.origin}/play/${state.code}`;
+
+    if (cachedQrUrl !== inviteUrl) {
+      cachedQrUrl = inviteUrl;
+      cachedQrSvg = renderCustomQrSvg(inviteUrl, state.code);
+    }
+
+    const seatedPlayers = state.players.filter(p => !p.left);
+
+    main.innerHTML = `
+      <div class="lobby-hero-bar">
+        <div class="lobby-hero-info">
+          <div class="lobby-kicker">${state.config.isPublic ? 'Public' : 'Private'}${state.config.hasPin ? ' · PIN' : ''}${state.config.isLocked ? ' · Locked' : ''} · ${TABLE_LAYOUT_LABELS[state.config.tableLayout]} · ${state.config.durationMinutes}m</div>
+          <h1 class="lobby-hero-title">${escapeHtml(state.config.roomName || `Table ${state.code}`)}</h1>
+          <div class="lobby-code-actions">
+            <span class="lobby-code tabular">${escapeHtml(state.code)}</span>
+            <button id="btn-copy-code" class="btn btn-sm" type="button">Copy code</button>
+            <button id="btn-copy-link" class="btn btn-sm" type="button">Copy link</button>
+            ${isHost ? `<button id="btn-lock-room" class="btn btn-sm" type="button">${state.config.isLocked ? 'Unlock' : 'Lock'}</button>` : ''}
+            <button id="btn-leave-lobby" class="btn btn-sm" type="button">Leave</button>
+          </div>
+        </div>
+
+        <div class="lobby-hero-right">
+          <div class="qr-ticket">${cachedQrSvg}</div>
+          <div class="lobby-start-slot">
+            ${
+              isHost
+                ? '<button id="btn-start-match" class="btn btn-primary btn-lg" type="button">Start match</button>'
+                : '<span class="roster-tag">Waiting for host</span>'
+            }
+            <button id="btn-claim-host" class="btn btn-sm" type="button" hidden>Claim host</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="lobby-body-grid">
+        <div class="lobby-col">
+          <div class="panel-box">
+            <div class="page-head-row" style="margin-bottom:0.65rem">
+              <h2 style="margin-bottom:0">Players</h2>
+              <span class="stat-label tabular">${seatedPlayers.length} / ${state.config.maxPlayers}</span>
+            </div>
+            <div>
+              ${seatedPlayers
+                .map(
+                  p => `
+                <div class="roster-item">
+                  <div class="roster-person">
+                    <span class="swatch-pair"><span style="background:${escapeHtml(p.appearance.shirtColor)}"></span><span style="background:${escapeHtml(p.appearance.trouserColor)}"></span></span>
+                    <span style="font-weight:600;font-size:0.9rem">${escapeHtml(p.name)}</span>
+                  </div>
+                  <div style="display:flex;gap:0.35rem;align-items:center">
+                    ${p.isHost ? '<span class="roster-tag host">Host</span>' : ''}
+                    ${p.id === state!.myPlayerId ? '<span class="roster-tag">You</span>' : ''}
+                    ${!p.connected ? '<span class="roster-tag">Offline</span>' : ''}
+                    ${isHost && p.id !== state!.myPlayerId ? `<button class="btn btn-sm" data-kick-id="${escapeHtml(p.id)}" type="button">Kick</button>` : ''}
+                  </div>
+                </div>`
+                )
+                .join('')}
+            </div>
+          </div>
+
+          <div class="panel-box">
+            <h2>Character</h2>
+            <div class="appearance-box">
+              <div class="char-preview-frame">${renderCharacterPreviewSvg(myAppearance)}</div>
+              <div style="display:flex;flex-direction:column;gap:0.65rem">
+                <div>
+                  <span class="field-label">Shirt</span>
+                  <div class="swatch-row" id="lobby-shirt-swatches">
+                    ${SHIRT_COLORS.map(
+                      c => `<button type="button" class="swatch-btn${c.hex.toUpperCase() === myAppearance.shirtColor.toUpperCase() ? ' selected' : ''}" data-hex="${c.hex}" aria-label="Shirt ${c.label}" style="background:${c.hex}"></button>`
+                    ).join('')}
+                  </div>
+                </div>
+                <div>
+                  <span class="field-label">Trousers</span>
+                  <div class="swatch-row" id="lobby-trouser-swatches">
+                    ${TROUSER_COLORS.map(
+                      c => `<button type="button" class="swatch-btn${c.hex.toUpperCase() === myAppearance.trouserColor.toUpperCase() ? ' selected' : ''}" data-hex="${c.hex}" aria-label="Trousers ${c.label}" style="background:${c.hex}"></button>`
+                    ).join('')}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="lobby-col">
+          <div class="panel-box">
+            <h2>Settings</h2>
+            <div style="margin-bottom:0.9rem">
+              <span class="field-label">Table layout</span>
+              <div class="layout-picker compact" data-lobby-layout>
+                ${TABLE_LAYOUTS.map(
+                  l => `
+                  <button type="button" class="layout-card${l === state!.config.tableLayout ? ' selected' : ''}" data-layout="${l}" ${isHost ? '' : 'disabled'}>
+                    ${renderLayoutIconSvg(l)}
+                    <span>${TABLE_LAYOUT_LABELS[l]}</span>
+                  </button>`
+                ).join('')}
+              </div>
+            </div>
+
+            <div class="setup-row-2">
+              <div>
+                <span class="field-label">Duration</span>
+                <div class="option-strip" data-lobby-cfg="durationMinutes">
+                  ${GAME_CONSTANTS.ALLOWED_DURATIONS_MIN.map(
+                    m => `<button type="button" class="option-box tabular${m === state!.config.durationMinutes ? ' selected' : ''}" data-val="${m}" ${isHost ? '' : 'disabled'}>${m}m</button>`
+                  ).join('')}
+                </div>
+              </div>
+              <div>
+                <span class="field-label">Bet window</span>
+                <div class="option-strip" data-lobby-cfg="bettingSeconds">
+                  ${GAME_CONSTANTS.ALLOWED_BETTING_SEC.map(
+                    s => `<button type="button" class="option-box tabular${s === state!.config.bettingSeconds ? ' selected' : ''}" data-val="${s}" ${isHost ? '' : 'disabled'}>${s}s</button>`
+                  ).join('')}
+                </div>
+              </div>
+            </div>
+
+            <div class="setup-row-2" style="margin-top:0.85rem">
+              <div>
+                <span class="field-label">Starting balance</span>
+                <div class="option-strip" data-lobby-cfg="startingCoins">
+                  ${GAME_CONSTANTS.ALLOWED_STARTING_COINS.map(
+                    c => `<button type="button" class="option-box tabular${c === state!.config.startingCoins ? ' selected' : ''}" data-val="${c}" ${isHost ? '' : 'disabled'}>₹${c.toLocaleString('en-IN')}</button>`
+                  ).join('')}
+                </div>
+              </div>
+              <div>
+                <span class="field-label">Credit limit</span>
+                <div class="option-strip" data-lobby-cfg="creditLimit">
+                  ${GAME_CONSTANTS.ALLOWED_CREDIT_LIMITS.map(
+                    l => `<button type="button" class="option-box tabular${l === state!.config.creditLimit ? ' selected' : ''}" data-val="${l}" ${isHost ? '' : 'disabled'}>${l === 0 ? 'Off' : `₹${l.toLocaleString('en-IN')}`}</button>`
+                  ).join('')}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    // Leaving redirects strictly to Home ('/')
+    main.querySelector('#btn-leave-lobby')?.addEventListener('click', () => leaveAndGo('/'));
+    main.querySelector('#btn-copy-code')?.addEventListener('click', async () => {
+      if (await copyToClipboard(state!.code)) showToast('Copied', 'ok', 1400);
+    });
+    main.querySelector('#btn-copy-link')?.addEventListener('click', async () => {
+      if (await copyToClipboard(inviteUrl)) showToast('Copied', 'ok', 1400);
+    });
+    main.querySelector('#btn-lock-room')?.addEventListener('click', () => {
+      send({ type: 'room:config', config: { isLocked: !state!.config.isLocked } });
+    });
+    main.querySelector('#btn-start-match')?.addEventListener('click', () => {
+      tabletopAudio.unlock();
+      send({ type: 'match:start' });
+    });
+
+    main.querySelectorAll('[data-kick-id]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const pid = (btn as HTMLElement).dataset.kickId;
+        if (pid) send({ type: 'player:kick', playerId: pid });
+      });
+    });
+
+    const claimBtn = main.querySelector('#btn-claim-host') as HTMLButtonElement;
+    if (!isHost && state.hostCanBeClaimedAt && Date.now() + clockOffsetMs >= state.hostCanBeClaimedAt) {
+      claimBtn.hidden = false;
+    }
+    claimBtn.addEventListener('click', () => send({ type: 'host:claim' }));
+
+    main.querySelectorAll('[data-lobby-layout] .layout-card').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (!isHost) return;
+        send({ type: 'room:config', config: { tableLayout: (btn as HTMLElement).dataset.layout as TableLayout } });
+      });
+    });
+
+    main.querySelectorAll('[data-lobby-cfg]').forEach(group => {
+      const key = (group as HTMLElement).dataset.lobbyCfg as
+        | 'durationMinutes'
+        | 'bettingSeconds'
+        | 'startingCoins'
+        | 'creditLimit';
+      group.querySelectorAll('.option-box').forEach(btn => {
+        btn.addEventListener('click', () => {
+          if (!isHost) return;
+          send({ type: 'room:config', config: { [key]: Number((btn as HTMLElement).dataset.val) } });
+        });
+      });
+    });
+
+    main.querySelectorAll('#lobby-shirt-swatches .swatch-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const next = { shirtColor: (btn as HTMLElement).dataset.hex!, trouserColor: myAppearance.trouserColor };
+        setAppearance(next);
+        send({ type: 'appearance:update', appearance: next });
+      });
+    });
+    main.querySelectorAll('#lobby-trouser-swatches .swatch-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const next = { shirtColor: myAppearance.shirtColor, trouserColor: (btn as HTMLElement).dataset.hex! };
+        setAppearance(next);
+        send({ type: 'appearance:update', appearance: next });
+      });
+    });
+  };
+
+  // ── Game Table Shell ─────────────────────────────────────
+
+  const ensureGameShell = () => {
+    if (mountedMode === 'game') return;
+    mountedMode = 'game';
+    root.innerHTML = `
+      <div class="game-shell">
+        <div id="sr-live-region" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+        <header class="game-header">
+          <div class="gh-left">
+            <div class="stat-inline">
+              <span class="stat-label">Bal</span>
+              <span id="hud-balance" class="stat-value tabular">₹0</span>
+            </div>
+            <div class="stat-inline" id="hud-debt-wrap" hidden>
+              <span class="stat-label">Debt</span>
+              <span id="hud-debt" class="stat-value debt tabular">₹0</span>
+            </div>
+          </div>
+
+          <div class="gh-center">
+            <span id="hud-state-tag" class="state-tag">Waiting</span>
+            <span id="hud-round-num" class="stat-label tabular">R1</span>
+            <span id="hud-match-timer" class="stat-value tabular">00:00</span>
+            <span id="hud-bet-timer" class="stat-value tabular muted">--</span>
+          </div>
+
+          <div class="gh-right">
+            <button id="btn-rolls-toggle" class="btn btn-sm" type="button">Rolls</button>
+            <button id="btn-audio-toggle" class="btn btn-sm" type="button">Audio</button>
+            <button id="btn-leave-game" class="btn btn-sm" type="button">Leave</button>
+          </div>
+        </header>
+
+        <div class="audio-pop" id="audio-popover" hidden>
+          <div class="audio-row">
+            <span>Ambience</span>
+            <button id="btn-amb-mute" class="btn btn-sm" type="button">On</button>
+          </div>
+          <input id="range-amb-vol" type="range" min="0" max="1" step="0.05" aria-label="Ambience volume">
+          <div class="audio-row">
+            <span>Effects</span>
+            <button id="btn-sfx-mute" class="btn btn-sm" type="button">On</button>
+          </div>
+        </div>
+
+        <div class="rolls-drawer" id="rolls-drawer" hidden></div>
+
+        <div class="scene-stage" id="scene-stage">
+          <canvas id="tabletop-canvas" aria-label="Dice table"></canvas>
+          <div class="stage-overlay" id="stage-labels"></div>
+          <div id="payout-banner" class="payout-banner" hidden></div>
+
+          <div id="reaction-strip" class="reaction-strip" hidden>
+            ${REACTIONS.map(
+              r => `<button type="button" class="btn btn-sm" data-react="${r}">${REACTION_LABELS[r]}</button>`
+            ).join('')}
+          </div>
+
+          <div id="chat-pop" class="chat-pop" hidden>
+            <form id="chat-pop-form" class="chat-pop-form">
+              <input id="chat-pop-input" class="text-input" type="text" maxlength="160" placeholder="Message" aria-label="Message" autocomplete="off">
+              <button type="submit" class="btn btn-primary btn-sm">Send</button>
+            </form>
+          </div>
+
+          <div id="webgl-error" class="scene-loading" hidden>
+            <h2>WebGL unavailable</h2>
+          </div>
+
+          <div id="scoreboard-wrap" class="scoreboard-wrap" hidden></div>
+        </div>
+
+        <footer class="betting-dock" aria-label="Notes">
+          <div class="denom-bar" role="radiogroup" aria-label="Note denominations">
+            ${DENOMINATIONS.map(
+              d => `
+              <button type="button" class="denom-btn${d === selectedDenom ? ' selected' : ''}" data-denom="${d}">
+                <span class="denom-amt tabular">${CURRENCY_META[d].label}</span>
+              </button>`
+            ).join('')}
+          </div>
+
+          <div class="dock-bottom-row">
+            <div class="dock-actions">
+              <button id="btn-undo" class="btn btn-sm" type="button">Undo</button>
+              <button id="btn-repeat" class="btn btn-sm" type="button">Repeat</button>
+              <button id="btn-clear" class="btn btn-sm" type="button">Clear</button>
+              <button id="btn-ready" class="btn btn-sm" type="button">Ready</button>
+              <button id="btn-credit" class="btn btn-sm btn-accent" type="button" hidden>Credit</button>
+            </div>
+            <div class="dock-right">
+              <button id="btn-toggle-react" class="btn btn-sm" type="button">React</button>
+              <button id="btn-toggle-chat" class="btn btn-sm" type="button">Chat</button>
+            </div>
+          </div>
+        </footer>
+
+        <div id="credit-modal" class="modal-backdrop" hidden>
+          <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="credit-title">
+            <h2 id="credit-title">Credit</h2>
+            <p id="credit-modal-copy" class="stat-label tabular"></p>
+            <div class="credit-amounts" id="credit-amounts"></div>
+            <button id="btn-credit-close" class="btn btn-sm" type="button">Cancel</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    // Leave always returns to Home ('/')
+    root.querySelector('#btn-leave-game')?.addEventListener('click', () => leaveAndGo('/'));
+
+    root.querySelector('#btn-rolls-toggle')?.addEventListener('click', () => {
+      rollsOpen = !rollsOpen;
+      audioOpen = false;
+      (root.querySelector('#audio-popover') as HTMLElement).hidden = true;
+      renderRollsDrawer();
+    });
+
+    root.querySelector('#btn-audio-toggle')?.addEventListener('click', () => {
+      tabletopAudio.unlock();
+      audioOpen = !audioOpen;
+      rollsOpen = false;
+      (root.querySelector('#rolls-drawer') as HTMLElement).hidden = true;
+      (root.querySelector('#audio-popover') as HTMLElement).hidden = !audioOpen;
+      syncAudioControls();
+    });
+    root.querySelector('#btn-amb-mute')?.addEventListener('click', () => {
+      tabletopAudio.unlock();
+      tabletopAudio.setAmbienceMuted(!tabletopAudio.ambienceMuted);
+      syncAudioControls();
+    });
+    root.querySelector('#btn-sfx-mute')?.addEventListener('click', () => {
+      tabletopAudio.unlock();
+      tabletopAudio.setSfxMuted(!tabletopAudio.sfxMuted);
+      syncAudioControls();
+    });
+    root.querySelector('#range-amb-vol')?.addEventListener('input', e => {
+      tabletopAudio.unlock();
+      tabletopAudio.setAmbienceVolume(Number((e.target as HTMLInputElement).value));
+    });
+
+    root.querySelectorAll('.denom-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        tabletopAudio.unlock();
+        selectedDenom = Number((btn as HTMLElement).dataset.denom) as Denomination;
+        root.querySelectorAll('.denom-btn').forEach(b => b.classList.toggle('selected', b === btn));
+      });
+    });
+
+    root.querySelector('#btn-undo')?.addEventListener('click', () => {
+      tabletopAudio.unlock();
+      send({ type: 'bet:undo' });
+    });
+    root.querySelector('#btn-repeat')?.addEventListener('click', () => {
+      tabletopAudio.unlock();
+      send({ type: 'bet:repeat' });
+    });
+    root.querySelector('#btn-clear')?.addEventListener('click', () => {
+      tabletopAudio.unlock();
+      send({ type: 'bet:clear' });
+    });
+    root.querySelector('#btn-ready')?.addEventListener('click', () => {
+      tabletopAudio.unlock();
+      if (!state) return;
+      const amReady = state.readyPlayerIds.includes(state.myPlayerId);
+      send({ type: 'round:ready', ready: !amReady });
+    });
+    root.querySelector('#btn-credit')?.addEventListener('click', () => {
+      creditModalOpen = true;
+      renderCreditModal();
+    });
+    root.querySelector('#btn-credit-close')?.addEventListener('click', () => {
+      creditModalOpen = false;
+      (root.querySelector('#credit-modal') as HTMLElement).hidden = true;
+    });
+
+    root.querySelector('#btn-toggle-react')?.addEventListener('click', () => {
+      tabletopAudio.unlock();
+      reactionOpen = !reactionOpen;
+      chatOpen = false;
+      (root.querySelector('#reaction-strip') as HTMLElement).hidden = !reactionOpen;
+      (root.querySelector('#chat-pop') as HTMLElement).hidden = true;
+    });
+    root.querySelectorAll('[data-react]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        tabletopAudio.unlock();
+        send({ type: 'reaction:send', reaction: (btn as HTMLElement).dataset.react });
+        reactionOpen = false;
+        (root.querySelector('#reaction-strip') as HTMLElement).hidden = true;
+      });
+    });
+
+    root.querySelector('#btn-toggle-chat')?.addEventListener('click', () => {
+      tabletopAudio.unlock();
+      chatOpen = !chatOpen;
+      reactionOpen = false;
+      (root.querySelector('#chat-pop') as HTMLElement).hidden = !chatOpen;
+      (root.querySelector('#reaction-strip') as HTMLElement).hidden = true;
+      if (chatOpen) (root.querySelector('#chat-pop-input') as HTMLInputElement).focus();
+    });
+    root.querySelector('#chat-pop-form')?.addEventListener('submit', e => {
+      e.preventDefault();
+      const input = root.querySelector('#chat-pop-input') as HTMLInputElement;
+      const text = input.value.trim();
+      if (!text) return;
+      if (send({ type: 'chat:send', text })) {
+        input.value = '';
+        chatOpen = false;
+        (root.querySelector('#chat-pop') as HTMLElement).hidden = true;
+      }
+    });
+
+    const stage = root.querySelector('#scene-stage') as HTMLElement;
+    const canvas = root.querySelector('#tabletop-canvas') as HTMLCanvasElement;
+    const labels = root.querySelector('#stage-labels') as HTMLElement;
+    const webglErr = root.querySelector('#webgl-error') as HTMLElement;
+
+    scene = new TabletopScene(stage, canvas, labels, {
+      onCellClick: num => {
+        tabletopAudio.unlock();
+        if (!state || state.phase !== 'BETTING') return;
+        if (state.myFinance.balance < selectedDenom) {
+          showToast('Insufficient balance', 'error', 1800);
+          return;
+        }
+        pendingConfirmCell = num;
+        send({ type: 'bet:place', number: num, denomination: selectedDenom });
+      },
+      onReady: () => {
+        webglErr.hidden = true;
+      },
+      onWebglError: message => {
+        webglErr.hidden = false;
+        webglErr.innerHTML = `<h2>${escapeHtml(message)}</h2>`;
+      },
+    });
+    scene.init(state?.config.tableLayout ?? 'classic');
+    startClockLoop();
+  };
+
+  const renderRollsDrawer = () => {
+    const el = root.querySelector('#rolls-drawer') as HTMLElement | null;
+    if (!el) return;
+    el.hidden = !rollsOpen;
+    if (!rollsOpen || !state) return;
+
+    const commit = state.roundCommitHash ? state.roundCommitHash.slice(0, 12) : '—';
+    const seed = state.revealedRoundSeed ? state.revealedRoundSeed.slice(0, 12) : 'hidden';
+    const rows = state.history
+      .slice(-12)
+      .reverse()
+      .map(
+        r => `
+        <div class="roll-row">
+          <span class="tabular"><strong>R${r.round}</strong></span>
+          <span class="tabular">${r.results.join(' · ')}</span>
+          <span class="stat-label">${r.allUnique ? 'Unique' : 'Fair'}</span>
+        </div>`
+      )
+      .join('');
+
+    el.innerHTML = `
+      <div class="page-head-row" style="margin-bottom:0.45rem">
+        <strong style="font-size:0.84rem">Recent rolls</strong>
+        <button id="btn-rolls-close" class="btn btn-sm" type="button">×</button>
+      </div>
+      <div class="roll-commit tabular">Commit: ${escapeHtml(commit)}…<br>Seed: ${escapeHtml(seed)}${state.revealedRoundSeed ? '…' : ''}</div>
+      <div class="roll-list">${rows || '<span class="muted" style="font-size:0.8rem">No rolls yet</span>'}</div>
+    `;
+    el.querySelector('#btn-rolls-close')?.addEventListener('click', () => {
+      rollsOpen = false;
+      el.hidden = true;
+    });
+  };
+
+  const syncAudioControls = () => {
+    const ambBtn = root.querySelector('#btn-amb-mute') as HTMLButtonElement | null;
+    const sfxBtn = root.querySelector('#btn-sfx-mute') as HTMLButtonElement | null;
+    const volRange = root.querySelector('#range-amb-vol') as HTMLInputElement | null;
+    if (ambBtn) ambBtn.textContent = tabletopAudio.ambienceMuted ? 'Muted' : 'On';
+    if (sfxBtn) sfxBtn.textContent = tabletopAudio.sfxMuted ? 'Muted' : 'On';
+    if (volRange) volRange.value = String(tabletopAudio.ambienceVolume);
+  };
+
+  const renderCreditModal = () => {
+    if (!state || !creditModalOpen) return;
+    const modal = root.querySelector('#credit-modal') as HTMLElement | null;
+    if (!modal) return;
+    const remaining = Math.max(0, state.myFinance.creditLimit - state.myFinance.creditReceived);
+    (modal.querySelector('#credit-modal-copy') as HTMLElement).textContent =
+      `${formatRupees(remaining)} / ${formatRupees(state.myFinance.creditLimit)}`;
+
+    const row = modal.querySelector('#credit-amounts') as HTMLElement;
+    row.innerHTML = GAME_CONSTANTS.CREDIT_REQUEST_AMOUNTS.map(amt => {
+      const ok = amt <= remaining && state!.myFinance.balance === 0;
+      return `<button type="button" class="btn${ok ? ' btn-primary' : ''}" data-credit-amt="${amt}" ${ok ? '' : 'disabled'}>${formatRupees(amt)}</button>`;
+    }).join('');
+    row.querySelectorAll('[data-credit-amt]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const amt = Number((btn as HTMLElement).dataset.creditAmt);
+        const requestId = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
+        send({ type: 'credit:request', amount: amt, requestId });
+        creditModalOpen = false;
+        modal.hidden = true;
+      });
+    });
+    modal.hidden = false;
+  };
+
+  const syncGameUi = () => {
+    if (!state || mountedMode !== 'game') return;
+    const fin = state.myFinance;
+    const isBetting = state.phase === 'BETTING';
+
+    (root.querySelector('#hud-balance') as HTMLElement).textContent = formatRupees(fin.balance);
+    const debtWrap = root.querySelector('#hud-debt-wrap') as HTMLElement;
+    debtWrap.hidden = fin.debt <= 0;
+    (root.querySelector('#hud-debt') as HTMLElement).textContent = formatRupees(fin.debt);
+
+    const tag = root.querySelector('#hud-state-tag') as HTMLElement;
+    tag.textContent = state.isFinalRound && isBetting ? 'Final' : PHASE_LABELS[state.phase] || state.phase;
+    tag.className = `state-tag ${state.phase.toLowerCase()}`;
+    (root.querySelector('#hud-round-num') as HTMLElement).textContent = `R${state.round}`;
+
+    const aKey = `${state.phase}:${state.round}`;
+    if (aKey !== lastAnnouncedKey) {
+      lastAnnouncedKey = aKey;
+      if (state.phase === 'LOCKED') announce(`Round ${state.round} locked.`);
+      if (state.phase === 'PAYOUT' && state.diceResults) {
+        announce(`Round ${state.round} rolled ${state.diceResults.join(', ')}.`);
+      }
+    }
+
+    root.querySelectorAll('.denom-btn').forEach(btn => {
+      const d = Number((btn as HTMLElement).dataset.denom);
+      (btn as HTMLButtonElement).disabled = !isBetting || fin.balance < d;
+    });
+
+    (root.querySelector('#btn-undo') as HTMLButtonElement).disabled = !isBetting || fin.notes.length === 0;
+    (root.querySelector('#btn-clear') as HTMLButtonElement).disabled = !isBetting || fin.notes.length === 0;
+    (root.querySelector('#btn-repeat') as HTMLButtonElement).disabled =
+      !isBetting || fin.notes.length > 0 || fin.lastRoundNotes.length === 0;
+
+    const readyBtn = root.querySelector('#btn-ready') as HTMLButtonElement;
+    const amReady = state.readyPlayerIds.includes(state.myPlayerId);
+    const connectedCount = state.players.filter(p => p.connected && !p.left).length;
+    readyBtn.disabled = !isBetting;
+    readyBtn.textContent = `${amReady ? 'Ready ✓' : 'Ready'} ${state.readyPlayerIds.length}/${connectedCount}`;
+
+    const creditBtn = root.querySelector('#btn-credit') as HTMLButtonElement;
+    const creditLeft = fin.creditLimit - fin.creditReceived;
+    creditBtn.hidden = !(
+      state.phase !== 'ENDED' &&
+      fin.balance === 0 &&
+      fin.creditLimit > 0 &&
+      creditLeft > 0
+    );
+
+    if (rollsOpen) renderRollsDrawer();
+
+    if (state.phase === 'ROLLING' && state.rollStartedAt) {
+      const rKey = `${state.round}:${state.rollStartedAt}`;
+      if (rKey !== lastRollSfxKey) {
+        lastRollSfxKey = rKey;
+        for (let i = 0; i < 6; i++) {
+          setTimeout(() => tabletopAudio.playDieTap(), i * 140 + 700);
+        }
+      }
+    }
+
+    const banner = root.querySelector('#payout-banner') as HTMLElement;
+    if (state.phase === 'PAYOUT') {
+      const p = fin.lastPayout;
+      if (p) {
+        const cls = p.net > 0 ? 'win' : p.net < 0 ? 'loss' : '';
+        banner.hidden = false;
+        banner.className = `payout-banner ${cls}`;
+        const repayCopy = p.debtRepaid > 0 ? `<span>Repaid ${formatRupees(p.debtRepaid)}</span>` : '';
+        const title = state.allUnique
+          ? '1–6 unique'
+          : p.net > 0
+            ? `+${formatRupees(p.net)}`
+            : p.net < 0
+              ? `−${formatRupees(Math.abs(p.net))}`
+              : 'Even';
+        banner.innerHTML = `<strong class="${cls}">${title}</strong><span class="tabular">Payout ${formatRupees(p.incomingEarnings)}</span>${repayCopy}`;
+        if (lastRoundAudible !== state.round) {
+          lastRoundAudible = state.round;
+          tabletopAudio.playPayout(p.net > 0);
+        }
+      } else if (state.allUnique) {
+        banner.hidden = false;
+        banner.className = 'payout-banner loss';
+        banner.innerHTML = '<strong class="loss">1–6 unique</strong>';
+      } else {
+        banner.hidden = true;
+      }
+    } else {
+      banner.hidden = true;
+    }
+
+    const sbWrap = root.querySelector('#scoreboard-wrap') as HTMLElement;
+    if (state.phase === 'ENDED' && state.finalDisclosure) {
+      renderScoreboard(sbWrap);
+      sbWrap.hidden = false;
+    } else {
+      sbWrap.hidden = true;
+    }
+
+    if (scene) {
+      scene.updateState({
+        layout: state.config.tableLayout,
+        players: state.players,
+        myPlayerId: state.myPlayerId,
+        phase: state.phase,
+        round: state.round,
+        interactive: isBetting,
+        clockOffsetMs,
+        rollStartedAt: state.rollStartedAt,
+        diceResults: state.diceResults,
+        diceCounts: state.diceCounts,
+        allUnique: state.allUnique,
+        tableNotes: state.tableNotes ?? [],
+        disclosedNotes: state.finalDisclosure?.mixedNotesByRegion ?? null,
+      });
+    }
+  };
+
+  const renderScoreboard = (wrap: HTMLElement) => {
+    if (!state?.finalDisclosure) return;
+    const isHost = state.hostId === state.myPlayerId;
+    const rows = state.finalDisclosure.leaderboard
+      .map(
+        e => `
+      <tr>
+        <td class="tabular">#${e.rank}</td>
+        <td>
+          <span class="swatch-pair" style="vertical-align:middle;margin-right:0.4rem">
+            <span style="background:${escapeHtml(e.appearance.shirtColor)}"></span>
+            <span style="background:${escapeHtml(e.appearance.trouserColor)}"></span>
+          </span>
+          <strong>${escapeHtml(e.name)}</strong>
+        </td>
+        <td class="tabular">${formatRupees(e.finalBalance)}</td>
+        <td class="tabular">${formatRupees(e.totalWagered)}</td>
+        <td class="tabular">${formatRupees(e.totalEarnings)}</td>
+        <td class="tabular">${formatRupees(e.totalCreditReceived)}</td>
+        <td class="tabular">${formatRupees(e.totalDebtRepaid)}</td>
+        <td class="tabular">${formatRupees(e.remainingDebt)}</td>
+        <td class="tabular ${e.netResult > 0 ? 'sb-pos' : e.netResult < 0 ? 'sb-neg' : ''}">${e.netResult > 0 ? '+' : ''}${formatRupees(e.netResult)}</td>
+      </tr>`
+      )
+      .join('');
+
+    wrap.innerHTML = `
+      <div class="scoreboard-card">
+        <div class="page-head-row" style="margin-bottom:0">
+          <h2>Standings</h2>
+          <span class="stat-label tabular">${state.finalDisclosure.highlights.totalRounds} rounds</span>
+        </div>
+
+        <div class="sb-table-wrap">
+          <table class="sb-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Player</th>
+                <th>Balance</th>
+                <th>Wagered</th>
+                <th>Earnings</th>
+                <th>Credit</th>
+                <th>Repaid</th>
+                <th>Debt</th>
+                <th>Net</th>
+              </tr>
+            </thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+
+        <div style="display:flex;justify-content:flex-end;gap:0.55rem;margin-top:1.1rem;flex-wrap:wrap">
+          <button id="btn-sb-png" class="btn btn-sm" type="button">Save PNG</button>
+          <button id="btn-sb-home" class="btn btn-sm" type="button">Home</button>
+          <button id="btn-sb-rematch" class="btn btn-primary btn-sm" type="button" ${isHost ? '' : 'disabled'}>
+            ${isHost ? 'Play again' : 'Host rematch'}
+          </button>
+        </div>
+      </div>
+    `;
+
+    wrap.querySelector('#btn-sb-png')?.addEventListener('click', () => {
+      if (state?.finalDisclosure) {
+        downloadStandingsPng(state.code, state.finalDisclosure.leaderboard, state.finalDisclosure.highlights.totalRounds);
+      }
+    });
+    wrap.querySelector('#btn-sb-home')?.addEventListener('click', () => leaveAndGo('/'));
+    wrap.querySelector('#btn-sb-rematch')?.addEventListener('click', () => send({ type: 'match:rematch' }));
+  };
+
+  const startClockLoop = () => {
+    if (clockRaf !== null) cancelAnimationFrame(clockRaf);
+    const loop = () => {
+      if (disposed || mountedMode !== 'game') return;
+      if (state) {
+        const now = Date.now() + clockOffsetMs;
+        const mEl = root.querySelector('#hud-match-timer') as HTMLElement | null;
+        const bEl = root.querySelector('#hud-bet-timer') as HTMLElement | null;
+        if (mEl && state.matchEndsAt !== null) mEl.textContent = formatClock(state.matchEndsAt - now);
+        if (bEl) {
+          bEl.textContent =
+            state.phase === 'BETTING' && state.phaseEndsAt !== null
+              ? `${Math.max(0, Math.ceil((state.phaseEndsAt - now) / 1000))}s`
+              : '--';
+        }
+      }
+      clockRaf = requestAnimationFrame(loop);
+    };
+    clockRaf = requestAnimationFrame(loop);
+  };
+
+  const applySnapshot = (snapshot: RoomSnapshot) => {
+    state = snapshot;
+    clockOffsetMs = snapshot.serverNow - Date.now();
+    if (snapshot.phase === 'LOBBY') {
+      renderLobby();
+    } else {
+      ensureGameShell();
+      syncGameUi();
+    }
+  };
+
+  const connect = async () => {
+    if (!navigator.onLine) {
+      showError('offline');
+      return;
+    }
+
+    try {
+      const res = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}`);
+      if (disposed) return;
+      if (res.status === 400 || res.status === 404) {
+        showError('not-found');
+        return;
+      }
+      const summary = (await res.json().catch(() => ({}))) as { config?: { hasPin?: boolean } };
+      if (summary.config?.hasPin && !enteredPin) {
+        pinNeeded = true;
+      }
+    } catch {
+      if (disposed) return;
+      showError('offline');
+      return;
+    }
+
+    const playerName = getPlayerName();
+    if (!playerName || (pinNeeded && !enteredPin)) {
+      showNameGate(pinNeeded);
+      return;
+    }
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const socket = new WebSocket(`${proto}//${window.location.host}/api/rooms/${encodeURIComponent(roomCode)}/ws`);
+    ws = socket;
+
+    socket.onopen = () => {
+      reconnectAttempts = 0;
+      socket.send(
+        JSON.stringify({
+          type: 'auth',
+          name: getPlayerName(),
+          sessionToken,
+          pin: enteredPin || undefined,
+          appearance: getAppearance(),
+        })
+      );
+      pingTimer = window.setInterval(() => {
+        if (ws && ws.readyState === WebSocket.OPEN) ws.send('ping');
+      }, 25_000);
+    };
+
+    socket.onmessage = ev => {
+      if (ev.data === 'pong') return;
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(ev.data) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      if (msg.type === 'room:joined' || msg.type === 'room:state') {
+        applySnapshot(msg.state as RoomSnapshot);
+        return;
+      }
+      if (msg.type === 'table:notes' && state) {
+        state.tableNotes = msg.tableNotes as RoomSnapshot['tableNotes'];
+        syncGameUi();
+        return;
+      }
+      if (msg.type === 'finance:update' && state) {
+        const prevNotesLen = state.myFinance.notes.length;
+        state.myFinance = msg.myFinance as RoomSnapshot['myFinance'];
+        if (state.myFinance.notes.length > prevNotesLen) {
+          tabletopAudio.playNotePlace();
+          if (pendingConfirmCell && scene) {
+            scene.flashCellConfirm(pendingConfirmCell);
+            pendingConfirmCell = null;
+          }
+        }
+        syncGameUi();
+        return;
+      }
+      if (msg.type === 'credit:granted') {
+        showToast(`+${formatRupees(Number(msg.amount))}`, 'ok', 2000);
+        return;
+      }
+      if (msg.type === 'ready:update' && state) {
+        state.readyPlayerIds = msg.readyPlayerIds as string[];
+        state.players = msg.players as RoomSnapshot['players'];
+        syncGameUi();
+        return;
+      }
+      if (msg.type === 'roster:update' && state) {
+        clockOffsetMs = Number(msg.serverNow) - Date.now();
+        state.hostId = String(msg.hostId);
+        state.hostCanBeClaimedAt = (msg.hostCanBeClaimedAt as number | null) ?? null;
+        state.players = msg.players as RoomSnapshot['players'];
+        state.readyPlayerIds = msg.readyPlayerIds as string[];
+        if (state.phase === 'LOBBY') renderLobby();
+        else syncGameUi();
+        return;
+      }
+      if (msg.type === 'reaction:event' && scene) {
+        const evData = msg.event as ReactionEvent;
+        scene.triggerReaction(evData.playerId, evData.reaction);
+        return;
+      }
+      if (msg.type === 'chat:message' && scene) {
+        const cMsg = msg.message as ChatMessage;
+        if (!cMsg.system && cMsg.playerId) scene.triggerChatBubble(cMsg.playerId, cMsg.text);
+        return;
+      }
+      if (msg.type === 'error') {
+        const code = String(msg.code || '');
+        if (code === 'NAME_REQUIRED') {
+          intentionalClose = true;
+          showNameGate(pinNeeded);
+        } else if (code === 'PIN_REQUIRED' || code === 'WRONG_PIN') {
+          intentionalClose = true;
+          enteredPin = '';
+          showNameGate(true, code === 'WRONG_PIN' ? 'Incorrect PIN' : '');
+        } else if (code === 'KICKED') {
+          intentionalClose = true;
+          showToast('Removed from table', 'error', 3500);
+          navigate('/');
+        } else if (code === 'ROOM_LOCKED') {
+          intentionalClose = true;
+          showToast('Table is locked', 'error', 3500);
+          navigate('/');
+        } else if (code === 'ROOM_FULL') {
+          intentionalClose = true;
+          showError('full');
+        } else if (code === 'ROOM_ENDED') {
+          intentionalClose = true;
+          showError('expired');
+        } else if (code === 'ROOM_NOT_FOUND') {
+          intentionalClose = true;
+          showError('not-found');
+        } else {
+          showToast(String(msg.message || 'Rejected'), 'error');
+        }
+      }
+    };
+
+    socket.onclose = ev => {
+      if (pingTimer !== null) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      if (intentionalClose || disposed) return;
+      if (ev.code === 4002) return showError('full');
+      if (ev.code === 4003) return showError('expired');
+      if (ev.code === 4004) return showError('not-found');
+      if (ev.code === 4005 || ev.code === 4006) {
+        navigate('/');
+        return;
+      }
+      if (ev.code === 4001) {
+        showToast('Opened in another tab', 'info', 3000);
+        return;
+      }
+
+      const delay = Math.min(5000, 700 * Math.pow(1.6, reconnectAttempts));
+      reconnectAttempts += 1;
+      reconnectTimer = window.setTimeout(() => {
+        if (!disposed && !intentionalClose) connect();
+      }, delay);
+    };
+  };
+
+  const leaveAndGo = (path: string) => {
+    intentionalClose = true;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'room:leave' }));
+    }
+    navigate(path);
+  };
+
+  connect();
+
+  return {
+    element: root,
+    cleanup: () => {
+      disposed = true;
+      intentionalClose = true;
+      window.removeEventListener('keydown', onKeyDown);
+      if (pingTimer !== null) clearInterval(pingTimer);
+      if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+      if (ws) {
+        try {
+          ws.close(1000, 'Navigated away');
+        } catch {
+          // ignore
+        }
+        ws = null;
+      }
+      destroyScene();
+    },
+  };
+}

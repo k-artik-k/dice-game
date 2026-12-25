@@ -1,19 +1,28 @@
 {
-  "name": "roll-and-stake",
-  "version": "2.0.0",
-  "description": "Roll & Stake (Gundata) – Real-time multiplayer dice game on Cloudflare Workers & Durable Objects",
+  "name": "dice-game",
+  "version": "3.0.0",
+  "description": "Dice Game – Handcrafted rural Indian Sankranthi tabletop multiplayer game on Cloudflare Workers & Durable Objects",
   "type": "module",
   "private": true,
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "dev": "vite build && wrangler dev",
+    "dev:client": "vite",
+    "build": "vite build",
+    "deploy": "vite build && wrangler deploy",
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/rules.test.ts"
   },
+  "dependencies": {
+    "@fontsource/bitter": "^5.2.5",
+    "@fontsource/ibm-plex-sans": "^5.2.5",
+    "three": "^0.175.0"
+  },
   "devDependencies": {
-    "@cloudflare/workers-types": "^4.20261224.0",
+    "@cloudflare/workers-types": "^5.20261223.1",
+    "@types/three": "^0.175.0",
     "qrcode-generator": "^2.0.4",
     "typescript": "^7.1.2",
+    "vite": "^6.2.0",
     "wrangler": "^4.177.0"
   }
 }
