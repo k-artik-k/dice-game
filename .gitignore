@@ -1,54 +1,29 @@
 # Node modules
-
 node_modules/
 
-# Logs
+# Cloudflare Wrangler local state
+.wrangler/
 
+# Logs
 logs
 *.log
 npm-debug.log*
 
-# Runtime files
-
-pids
-*.pid
-*.seed
-*.pid.lock
-
-# Dependency directories
-
-jspm_packages/
-
 # Environment variables
-
 .env
 .env.local
 .env.production
+.dev.vars
 
-# OS files
-
+# OS & IDE files
 .DS_Store
 Thumbs.db
-
-# IDE files
-
 .vscode/
 .idea/
 
-# Build files
-
+# Build & temp files
 dist/
 build/
-
-# Temporary files
-
 tmp/
 temp/
-
-# Coverage
-
 coverage/
-
-# Render cache
-
-.render

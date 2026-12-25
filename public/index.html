@@ -1,208 +1,512 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <meta name="description" content="Roll & Stake – A premium multiplayer dice board game with virtual coins. Play with friends!">
-  <title>Roll & Stake – Virtual Dice Casino</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="description" content="Roll & Stake (Gundata) – A festive multiplayer dice tabletop game with virtual coins. Play live with friends!">
+  <title>Roll &amp; Stake · Gundata Dice Tabletop</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/die_1.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700;9..144,800&family=JetBrains+Mono:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-  <!-- LOBBY SCREEN -->
-  <div id="screen-lobby" class="screen active">
-    <div class="lobby-container">
-      <div class="lobby-logo">
-        <div class="logo-icon">
-          <img src="/assets/die_6.svg" alt="Dice" class="logo-die">
+  <!-- Toast Container -->
+  <div id="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- ═══════════════ LOBBY SCREEN ═══════════════ -->
+  <main id="screen-lobby" class="screen active">
+    <header class="lobby-topbar">
+      <button id="btn-rules-lobby" class="icon-btn" title="How to Play" aria-label="How to Play">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg>
+      </button>
+      <button class="icon-btn theme-toggle" title="Toggle theme" aria-label="Toggle theme"></button>
+    </header>
+
+    <div class="lobby-shell">
+      <div class="lobby-hero">
+        <div class="hero-emblem" aria-hidden="true">
+          <img src="/assets/die_1.svg" alt="" class="emblem-die emblem-die-left">
+          <img src="/assets/die_6.svg" alt="" class="emblem-die emblem-die-right">
         </div>
-        <h1>Roll & Stake</h1>
-        <p class="lobby-subtitle">Virtual Dice Casino</p>
+        <p class="eyebrow">Gundata · Dice Tabletop</p>
+        <h1 class="brand-title">Roll &amp; Stake</h1>
+        <p class="hero-desc">Six dice, one ritual board, real-time multiplayer rounds with friends.</p>
       </div>
 
-      <div class="lobby-card">
-        <label class="lobby-label" for="player-name">Display Name</label>
-        <div class="name-input-row">
-          <input type="text" id="player-name" placeholder="Enter your name" maxlength="20" autocomplete="off">
-          <button id="btn-random-name" class="btn-icon" title="Generate random name">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 4v6h6"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
-          </button>
+      <section class="lobby-card" aria-label="Create or join a room">
+        <div class="field-group">
+          <label class="field-label" for="player-name">Display Name</label>
+          <div class="input-with-action">
+            <input type="text" id="player-name" maxlength="20" placeholder="Enter your name" autocomplete="nickname">
+            <button id="btn-random-name" class="input-action-btn" type="button" title="Random name" aria-label="Generate random name">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1" fill="currentColor"/><circle cx="15.5" cy="15.5" r="1" fill="currentColor"/><circle cx="12" cy="12" r="1" fill="currentColor"/></svg>
+            </button>
+          </div>
         </div>
 
-        <button id="btn-create" class="btn-primary">Create Private Room</button>
+        <div class="segmented-tabs" role="tablist" aria-label="Room mode">
+          <button id="tab-create" class="seg-tab active" type="button" role="tab" aria-selected="true" aria-controls="panel-create">Create Table</button>
+          <button id="tab-join" class="seg-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-join">Join Code</button>
+        </div>
 
-        <div class="lobby-divider"><span>or join existing</span></div>
+        <!-- Create Panel -->
+        <div id="panel-create" class="tab-panel active" role="tabpanel" aria-labelledby="tab-create">
+          <div class="field-group">
+            <span class="field-label">Match Length</span>
+            <div class="pill-row" data-config-group="durationMinutes">
+              <button type="button" class="option-pill" data-value="3">3m</button>
+              <button type="button" class="option-pill active" data-value="5">5m</button>
+              <button type="button" class="option-pill" data-value="10">10m</button>
+              <button type="button" class="option-pill" data-value="15">15m</button>
+              <button type="button" class="option-pill" data-value="30">30m</button>
+            </div>
+          </div>
 
-        <label class="lobby-label" for="room-code-input">Room Code</label>
-        <input type="text" id="room-code-input" placeholder="Enter 6-character code" maxlength="6" autocomplete="off" style="text-transform:uppercase">
-        <button id="btn-join" class="btn-secondary">Join Room</button>
-      </div>
+          <div class="field-row-2">
+            <div class="field-group">
+              <span class="field-label">Bet Window</span>
+              <div class="pill-row" data-config-group="bettingSeconds">
+                <button type="button" class="option-pill" data-value="15">15s</button>
+                <button type="button" class="option-pill active" data-value="20">20s</button>
+                <button type="button" class="option-pill" data-value="30">30s</button>
+              </div>
+            </div>
 
-      <div class="lobby-footer">
-        <button id="btn-theme-lobby" class="btn-icon theme-toggle" title="Toggle theme">
-          <svg id="theme-icon-lobby" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
-        </button>
-        <span class="lobby-note">Virtual coins only — no real money</span>
-      </div>
+            <div class="field-group">
+              <span class="field-label">Starting Coins</span>
+              <div class="pill-row" data-config-group="startingCoins">
+                <button type="button" class="option-pill" data-value="500">500</button>
+                <button type="button" class="option-pill active" data-value="1000">1K</button>
+                <button type="button" class="option-pill" data-value="2000">2K</button>
+                <button type="button" class="option-pill" data-value="5000">5K</button>
+              </div>
+            </div>
+          </div>
+
+          <label class="toggle-row" for="toggle-debt-create">
+            <span class="toggle-copy">
+              <strong>Allow Debt (Overdraft)</strong>
+              <small id="debt-hint-create">Off — players cannot bet below 0 coins</small>
+            </span>
+            <span class="switch">
+              <input type="checkbox" id="toggle-debt-create">
+              <span class="switch-track"></span>
+            </span>
+          </label>
+
+          <button id="btn-create" class="btn-primary" type="button">Create Private Table</button>
+        </div>
+
+        <!-- Join Panel -->
+        <div id="panel-join" class="tab-panel" role="tabpanel" aria-labelledby="tab-join">
+          <div class="field-group">
+            <label class="field-label" for="room-code-input">6-Character Room Code</label>
+            <input type="text" id="room-code-input" class="code-input" maxlength="6" placeholder="K8P4MZ" autocomplete="off" spellcheck="false">
+            <div id="room-preview" class="room-preview" hidden></div>
+          </div>
+
+          <button id="btn-join" class="btn-primary" type="button">Join Table</button>
+        </div>
+      </section>
+
+      <footer class="lobby-footer">
+        <span>Virtual coins only · No real money</span>
+        <span class="dot-sep" aria-hidden="true">·</span>
+        <button id="btn-rules-link" class="link-btn" type="button">Game Rules</button>
+      </footer>
     </div>
-  </div>
+  </main>
 
-  <!-- GAME SCREEN -->
-  <div id="screen-game" class="screen">
-    <!-- Top HUD -->
-    <div id="game-hud">
+  <!-- ═══════════════ WAITING ROOM SCREEN ═══════════════ -->
+  <section id="screen-waiting" class="screen">
+    <header class="hud-bar">
       <div class="hud-left">
-        <div id="hud-balance" class="hud-item">
-          <span class="hud-label">Balance</span>
-          <span id="balance-value">1,000</span>
-        </div>
-      </div>
-      <div class="hud-center">
-        <div id="hud-round" class="hud-item">
-          <span class="hud-label">Round</span>
-          <span id="round-value">1</span>
-        </div>
-        <div id="hud-phase" class="phase-badge">WAITING</div>
+        <button id="btn-leave-waiting" class="icon-btn" title="Leave table" aria-label="Leave table">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        </button>
+        <span class="hud-brand">Roll &amp; Stake</span>
       </div>
       <div class="hud-right">
-        <button id="btn-share" class="btn-icon" title="Share room">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
+        <button id="btn-rules-waiting" class="icon-btn" title="How to Play" aria-label="How to Play">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg>
         </button>
-        <button id="btn-sound" class="btn-icon" title="Toggle sound">
-          <svg id="sound-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
-        </button>
-        <button id="btn-theme-game" class="btn-icon theme-toggle" title="Toggle theme">
-          <svg id="theme-icon-game" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
-        </button>
-        <button id="btn-chat-toggle" class="btn-icon chat-badge-container" title="Open chat">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-          <span id="chat-unread" class="chat-badge" style="display:none">0</span>
+        <button class="icon-btn theme-toggle" title="Toggle theme" aria-label="Toggle theme"></button>
+        <button id="btn-chat-waiting" class="icon-btn chat-btn-trigger" title="Open chat" aria-label="Open chat">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span class="unread-badge" hidden>0</span>
         </button>
       </div>
-    </div>
+    </header>
 
-    <!-- Betting Timer Bar -->
-    <div id="betting-timer-bar">
-      <div id="betting-timer-fill"></div>
-      <span id="betting-timer-text">20s</span>
-    </div>
-
-    <!-- Match Timer -->
-    <div id="match-timer">
-      <span id="match-timer-text">30:00</span>
-    </div>
-
-    <!-- Chip Selector -->
-    <div id="chip-selector" style="display:none">
-      <button class="chip-btn active" data-value="100">100</button>
-      <button class="chip-btn" data-value="200">200</button>
-      <button class="chip-btn" data-value="500">500</button>
-      <button class="chip-btn" data-value="1000">1K</button>
-    </div>
-
-    <!-- Board Container -->
-    <div id="board-wrapper">
-      <div id="game-board">
-        <!-- Row 1: 1 2 3 4 -->
-        <div class="board-cell" data-number="1">
-          <span class="cell-number">1</span>
-          <div class="chip-stack" data-number="1"></div>
-        </div>
-        <div class="board-cell" data-number="2">
-          <span class="cell-number">2</span>
-          <div class="chip-stack" data-number="2"></div>
-        </div>
-        <div class="board-cell" data-number="3">
-          <span class="cell-number">3</span>
-          <div class="chip-stack" data-number="3"></div>
-        </div>
-        <div class="board-cell" data-number="4">
-          <span class="cell-number">4</span>
-          <div class="chip-stack" data-number="4"></div>
+    <div class="waiting-grid">
+      <div class="waiting-main">
+        <div class="surface-card invite-card">
+          <div class="invite-top">
+            <div>
+              <span class="field-label">Room Code</span>
+              <div class="invite-code-row">
+                <span id="waiting-code" class="invite-code">------</span>
+                <button id="btn-copy-code" class="mini-btn" type="button">Copy</button>
+              </div>
+              <p class="muted-note">Share this code or scan to join before the match starts.</p>
+              <div class="invite-actions">
+                <button id="btn-copy-link-waiting" class="btn-secondary btn-sm" type="button">Copy Invite Link</button>
+              </div>
+            </div>
+            <div id="waiting-qr" class="qr-box" aria-label="Room QR Code"></div>
+          </div>
         </div>
 
-        <!-- Row 2: 5 | Ritual Center (2 cols) | 6 -->
-        <div class="board-cell" data-number="5">
-          <span class="cell-number">5</span>
-          <div class="chip-stack" data-number="5"></div>
-        </div>
+        <div class="surface-card">
+          <div class="card-header-row">
+            <h2>Table Rules</h2>
+            <span id="waiting-role-badge" class="role-badge">Host Controls</span>
+          </div>
 
-        <div id="ritual-center">
-          <img src="/assets/ritual_center.png" alt="Ritual center" id="ritual-img">
-        </div>
+          <div class="config-grid">
+            <div class="field-group">
+              <span class="field-label">Match Length</span>
+              <div class="pill-row" id="waiting-duration-pills" data-waiting-config="durationMinutes">
+                <button type="button" class="option-pill" data-value="3">3m</button>
+                <button type="button" class="option-pill" data-value="5">5m</button>
+                <button type="button" class="option-pill" data-value="10">10m</button>
+                <button type="button" class="option-pill" data-value="15">15m</button>
+                <button type="button" class="option-pill" data-value="30">30m</button>
+              </div>
+            </div>
 
-        <div class="board-cell" data-number="6">
-          <span class="cell-number">6</span>
-          <div class="chip-stack" data-number="6"></div>
+            <div class="field-group">
+              <span class="field-label">Bet Window</span>
+              <div class="pill-row" id="waiting-betting-pills" data-waiting-config="bettingSeconds">
+                <button type="button" class="option-pill" data-value="15">15s</button>
+                <button type="button" class="option-pill" data-value="20">20s</button>
+                <button type="button" class="option-pill" data-value="30">30s</button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <span class="field-label">Starting Coins</span>
+              <div class="pill-row" id="waiting-coins-pills" data-waiting-config="startingCoins">
+                <button type="button" class="option-pill" data-value="500">500</button>
+                <button type="button" class="option-pill" data-value="1000">1K</button>
+                <button type="button" class="option-pill" data-value="2000">2K</button>
+                <button type="button" class="option-pill" data-value="5000">5K</button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <span class="field-label">Overdraft / Debt</span>
+              <label class="toggle-row compact" for="toggle-debt-waiting">
+                <span id="debt-label-waiting">Prevent below 0</span>
+                <span class="switch">
+                  <input type="checkbox" id="toggle-debt-waiting">
+                  <span class="switch-track"></span>
+                </span>
+              </label>
+            </div>
+          </div>
+
+          <div class="waiting-cta">
+            <button id="btn-start-match" class="btn-primary" type="button">Start Match</button>
+            <div id="waiting-host-status" class="waiting-pill" hidden>
+              <span class="pulse-dot"></span>
+              <span>Waiting for host to start the match…</span>
+            </div>
+            <button id="btn-claim-host" class="btn-secondary btn-sm" type="button" hidden>Take Over as Host</button>
+          </div>
         </div>
       </div>
+
+      <aside class="surface-card waiting-players-card">
+        <div class="card-header-row">
+          <h2>Seated Players</h2>
+          <span id="waiting-player-count" class="count-pill">1 / 10</span>
+        </div>
+        <div id="waiting-players-list" class="roster-list"></div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ═══════════════ GAME TABLE SCREEN ═══════════════ -->
+  <section id="screen-game" class="screen">
+    <header class="hud-bar game-hud">
+      <div class="hud-left">
+        <div class="balance-chip" id="hud-balance-chip">
+          <span class="hud-micro">Coins</span>
+          <span id="balance-value" class="mono-num">1,000</span>
+        </div>
+        <button id="btn-share-game" class="code-chip" type="button" title="Share room & QR code">
+          <span id="hud-room-code">------</span>
+        </button>
+      </div>
+
+      <div class="hud-center">
+        <div class="round-meta">
+          <span id="round-value" class="round-tag">R1</span>
+          <span id="final-round-tag" class="final-tag" hidden>FINAL</span>
+        </div>
+        <span id="phase-badge" class="phase-badge phase-betting">PLACE BETS</span>
+        <div class="match-clock" title="Time remaining in match">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+          <span id="match-timer-text" class="mono-num">05:00</span>
+        </div>
+      </div>
+
+      <div class="hud-right">
+        <button id="btn-sound" class="icon-btn" title="Toggle sound" aria-label="Toggle sound">
+          <svg id="icon-sound-on" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+          <svg id="icon-sound-off" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+        </button>
+        <button id="btn-rules-game" class="icon-btn" title="How to Play" aria-label="How to Play">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg>
+        </button>
+        <button class="icon-btn theme-toggle" title="Toggle theme" aria-label="Toggle theme"></button>
+        <button id="btn-chat-game" class="icon-btn chat-btn-trigger" title="Room chat" aria-label="Room chat">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span class="unread-badge" hidden>0</span>
+        </button>
+        <button id="btn-leave-game" class="icon-btn" title="Leave table" aria-label="Leave table">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Betting Countdown Strip (fixed space, never clipped) -->
+    <div id="betting-timer-strip" class="timer-strip">
+      <div class="timer-track">
+        <div id="betting-timer-fill" class="timer-fill"></div>
+      </div>
+      <span id="betting-timer-text" class="timer-pill mono-num">--</span>
     </div>
 
-    <!-- Dice Area (BELOW the board) -->
-    <div id="dice-section">
-      <div id="dice-area">
-        <div class="die" id="die-0"><img src="/assets/die_1.svg" alt=""></div>
-        <div class="die" id="die-1"><img src="/assets/die_1.svg" alt=""></div>
-        <div class="die" id="die-2"><img src="/assets/die_1.svg" alt=""></div>
-        <div class="die" id="die-3"><img src="/assets/die_1.svg" alt=""></div>
-        <div class="die" id="die-4"><img src="/assets/die_1.svg" alt=""></div>
-        <div class="die" id="die-5"><img src="/assets/die_1.svg" alt=""></div>
+    <div class="game-workspace">
+      <!-- Primary Tabletop Column -->
+      <main class="table-column">
+        <div class="board-frame">
+          <div id="game-board" class="gundata-board" role="group" aria-label="Dice betting board">
+            <div class="board-cell" data-number="1" role="button" tabindex="0" aria-label="Bet on 1">
+              <div class="cell-top">
+                <span class="cell-match-badge" hidden></span>
+                <button type="button" class="my-stake-pill" data-clear-num="1" hidden title="Click to clear your bet on 1"></button>
+              </div>
+              <span class="cell-num">1</span>
+              <div class="chip-stack" data-stack="1"></div>
+            </div>
+            <div class="board-cell" data-number="2" role="button" tabindex="0" aria-label="Bet on 2">
+              <div class="cell-top">
+                <span class="cell-match-badge" hidden></span>
+                <button type="button" class="my-stake-pill" data-clear-num="2" hidden title="Click to clear your bet on 2"></button>
+              </div>
+              <span class="cell-num">2</span>
+              <div class="chip-stack" data-stack="2"></div>
+            </div>
+            <div class="board-cell" data-number="3" role="button" tabindex="0" aria-label="Bet on 3">
+              <div class="cell-top">
+                <span class="cell-match-badge" hidden></span>
+                <button type="button" class="my-stake-pill" data-clear-num="3" hidden title="Click to clear your bet on 3"></button>
+              </div>
+              <span class="cell-num">3</span>
+              <div class="chip-stack" data-stack="3"></div>
+            </div>
+            <div class="board-cell" data-number="4" role="button" tabindex="0" aria-label="Bet on 4">
+              <div class="cell-top">
+                <span class="cell-match-badge" hidden></span>
+                <button type="button" class="my-stake-pill" data-clear-num="4" hidden title="Click to clear your bet on 4"></button>
+              </div>
+              <span class="cell-num">4</span>
+              <div class="chip-stack" data-stack="4"></div>
+            </div>
+            <div class="board-cell" data-number="5" role="button" tabindex="0" aria-label="Bet on 5">
+              <div class="cell-top">
+                <span class="cell-match-badge" hidden></span>
+                <button type="button" class="my-stake-pill" data-clear-num="5" hidden title="Click to clear your bet on 5"></button>
+              </div>
+              <span class="cell-num">5</span>
+              <div class="chip-stack" data-stack="5"></div>
+            </div>
+
+            <div class="ritual-center" aria-hidden="true">
+              <img src="/assets/ritual_center.png" alt="" class="ritual-img">
+            </div>
+
+            <div class="board-cell" data-number="6" role="button" tabindex="0" aria-label="Bet on 6">
+              <div class="cell-top">
+                <span class="cell-match-badge" hidden></span>
+                <button type="button" class="my-stake-pill" data-clear-num="6" hidden title="Click to clear your bet on 6"></button>
+              </div>
+              <span class="cell-num">6</span>
+              <div class="chip-stack" data-stack="6"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Dice Tray + Payout Summary -->
+        <div class="dice-tray-card">
+          <div class="tray-header">
+            <span id="tray-status-label" class="tray-label">Ready to roll</span>
+            <span id="house-discard-banner" class="discard-banner" hidden>House Discard · 1-2-3-4-5-6</span>
+          </div>
+          <div id="dice-tray" class="dice-tray">
+            <div class="die-slot" id="die-0"><img src="/assets/die_1.svg" alt="Die 1"></div>
+            <div class="die-slot" id="die-1"><img src="/assets/die_2.svg" alt="Die 2"></div>
+            <div class="die-slot" id="die-2"><img src="/assets/die_3.svg" alt="Die 3"></div>
+            <div class="die-slot" id="die-3"><img src="/assets/die_4.svg" alt="Die 4"></div>
+            <div class="die-slot" id="die-4"><img src="/assets/die_5.svg" alt="Die 5"></div>
+            <div class="die-slot" id="die-5"><img src="/assets/die_6.svg" alt="Die 6"></div>
+          </div>
+          <div id="payout-card" class="payout-card" hidden></div>
+        </div>
+
+        <!-- Chip Rack & Quick Controls -->
+        <div id="bet-controls" class="bet-controls-card">
+          <div class="chip-rack" role="radiogroup" aria-label="Select chip value">
+            <button type="button" class="casino-chip" data-chip="50">50</button>
+            <button type="button" class="casino-chip active" data-chip="100">100</button>
+            <button type="button" class="casino-chip" data-chip="200">200</button>
+            <button type="button" class="casino-chip" data-chip="500">500</button>
+            <button type="button" class="casino-chip" data-chip="1000">1K</button>
+          </div>
+          <div class="bet-actions">
+            <button id="btn-repeat-bet" class="action-btn" type="button" title="Repeat previous round bets">Repeat</button>
+            <button id="btn-clear-bets" class="action-btn" type="button" title="Clear all your bets this round">Clear</button>
+            <button id="btn-ready-toggle" class="action-btn ready-btn" type="button" title="Signal ready to roll immediately">
+              <span id="ready-btn-label">Ready</span>
+              <span id="ready-count-badge" class="ready-count"></span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Recent Rolls Strip -->
+        <div class="recent-strip-card">
+          <span class="field-label">Recent Rolls</span>
+          <div id="recent-rolls-strip" class="recent-rolls-strip">
+            <span class="muted-note">No rolls yet</span>
+          </div>
+        </div>
+      </main>
+
+      <!-- Side Panel: Live Standings / Stats / Inline Chat (desktop) -->
+      <aside class="side-column">
+        <div class="side-card">
+          <div class="side-tabs" role="tablist">
+            <button type="button" class="side-tab active" data-side-tab="standings" role="tab" aria-selected="true">Standings</button>
+            <button type="button" class="side-tab" data-side-tab="history" role="tab" aria-selected="false">Stats &amp; Log</button>
+            <button type="button" class="side-tab desktop-only" data-side-tab="chat" role="tab" aria-selected="false">Chat</button>
+          </div>
+
+          <div id="side-standings" class="side-panel active">
+            <div id="live-standings-list" class="standings-list"></div>
+          </div>
+
+          <div id="side-history" class="side-panel">
+            <div class="freq-box">
+              <span class="field-label">Number Frequency</span>
+              <div id="frequency-bars" class="freq-bars"></div>
+            </div>
+            <div class="history-box">
+              <span class="field-label">Round History</span>
+              <div id="history-log-list" class="history-log-list">
+                <span class="muted-note">Rounds will appear here after the first roll.</span>
+              </div>
+            </div>
+          </div>
+
+          <div id="side-chat" class="side-panel desktop-only">
+            <div id="chat-inline-slot"></div>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ═══════════════ LEADERBOARD SCREEN ═══════════════ -->
+  <section id="screen-leaderboard" class="screen">
+    <canvas id="confetti-canvas" aria-hidden="true"></canvas>
+    <div class="leaderboard-shell">
+      <div class="lb-hero">
+        <p id="lb-end-reason" class="eyebrow">Match Complete</p>
+        <h1 class="brand-title">Final Standings</h1>
+      </div>
+
+      <div id="leaderboard-podium" class="podium-row"></div>
+
+      <div id="match-highlights" class="highlights-grid"></div>
+
+      <div class="surface-card lb-table-card">
+        <div id="leaderboard-list" class="lb-list"></div>
+      </div>
+
+      <div class="lb-actions">
+        <button id="btn-rematch" class="btn-primary" type="button">Rematch in Same Room</button>
+        <button id="btn-claim-host-ended" class="btn-secondary" type="button" hidden>Take Over as Host</button>
+        <button id="btn-back-lobby" class="btn-secondary" type="button">Back to Lobby</button>
       </div>
     </div>
+  </section>
 
-    <!-- Payout Overlay -->
-    <div id="payout-overlay" style="display:none">
-      <div id="payout-content"></div>
-    </div>
-
-    <!-- Players Bar -->
-    <div id="players-bar"></div>
-
-    <!-- Chat Panel -->
-    <div id="chat-panel" class="chat-hidden">
-      <div id="chat-header">
+  <!-- ═══════════════ SHARED CHAT DRAWER / MOUNT ═══════════════ -->
+  <div id="chat-drawer-backdrop" class="drawer-backdrop" hidden></div>
+  <aside id="chat-drawer" class="chat-drawer" aria-label="Room chat">
+    <div id="chat-widget" class="chat-widget">
+      <div class="chat-header">
         <span>Room Chat</span>
-        <button id="btn-chat-close" class="btn-icon">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        <button id="btn-chat-close" class="icon-btn" type="button" aria-label="Close chat">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
-      <div id="chat-messages"></div>
-      <div id="chat-input-area">
-        <input type="text" id="chat-input" placeholder="Type a message..." maxlength="200" autocomplete="off">
-        <button id="btn-chat-send" class="btn-icon">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+      <div id="chat-messages" class="chat-messages"></div>
+      <form id="chat-form" class="chat-form" autocomplete="off">
+        <input type="text" id="chat-input" maxlength="200" placeholder="Say something…">
+        <button type="submit" class="btn-send" aria-label="Send message">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
         </button>
-      </div>
+      </form>
     </div>
+  </aside>
 
-    <!-- Share Modal -->
-    <div id="share-modal" class="modal" style="display:none">
-      <div class="modal-content">
-        <h3>Share Room</h3>
-        <div id="room-code-display" class="room-code-big"></div>
-        <div id="qr-code-container"></div>
-        <button id="btn-copy-link" class="btn-secondary">Copy Invite Link</button>
-        <button id="btn-close-modal" class="btn-icon modal-close">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-        </button>
-      </div>
+  <!-- ═══════════════ SHARE MODAL ═══════════════ -->
+  <div id="share-modal" class="modal" hidden>
+    <div class="modal-card">
+      <button id="btn-close-share" class="icon-btn modal-close" type="button" aria-label="Close modal">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+      <h2>Invite Friends</h2>
+      <div id="share-room-code" class="invite-code center">------</div>
+      <div id="share-qr-box" class="qr-box center"></div>
+      <button id="btn-copy-link-modal" class="btn-primary" type="button">Copy Invite Link</button>
     </div>
   </div>
 
-  <!-- LEADERBOARD SCREEN -->
-  <div id="screen-leaderboard" class="screen">
-    <div class="leaderboard-container">
-      <h2 class="leaderboard-title">Game Over</h2>
-      <p class="leaderboard-sub">Final Standings</p>
-      <div id="leaderboard-podium"></div>
-      <div id="leaderboard-list"></div>
-      <button id="btn-play-again" class="btn-primary">Play Again</button>
+  <!-- ═══════════════ RULES MODAL ═══════════════ -->
+  <div id="rules-modal" class="modal" hidden>
+    <div class="modal-card rules-card">
+      <button id="btn-close-rules" class="icon-btn modal-close" type="button" aria-label="Close modal">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+      <h2>How to Play</h2>
+      <ul class="rules-list">
+        <li><strong>Bet on 1–6:</strong> Pick a chip and tap any cell while the round timer is open. Tap your stake pill (or right-click) to clear that number.</li>
+        <li><strong>Six Dice Roll:</strong> After betting locks, 6 dice are rolled fairly on the server.</li>
+        <li><strong>2+ Matches Win:</strong> If your number appears <strong>2 or more times</strong>, you receive <code>bet × count</code> back! Example: bet <strong>100</strong> on <strong>4</strong>, roll two 4s → get <strong>200</strong> back (net <strong>+100</strong>); three 4s → <strong>300</strong> back (net <strong>+200</strong>).</li>
+        <li><strong>Single Match or Miss:</strong> If a number appears 0 or 1 time, that bet loses.</li>
+        <li><strong>House Discard:</strong> If all 6 dice are unique (<code>1-2-3-4-5-6</code>), every bet loses that round.</li>
+        <li><strong>Winning the Match:</strong> The player with the highest coin balance when the final round finishes wins!</li>
+      </ul>
+      <button id="btn-rules-done" class="btn-primary" type="button">Got it</button>
     </div>
-    <canvas id="confetti-canvas"></canvas>
   </div>
 
-  <script src="/socket.io/socket.io.js"></script>
-  <script src="game.js"></script>
+  <!-- ═══════════════ SESSION REPLACED OVERLAY ═══════════════ -->
+  <div id="replaced-modal" class="modal" hidden>
+    <div class="modal-card">
+      <h2>Session Moved</h2>
+      <p class="muted-note">This seat was opened in another tab or window.</p>
+      <button id="btn-reload-session" class="btn-primary" type="button">Reconnect Here</button>
+    </div>
+  </div>
+
+  <script type="module" src="/js/app.js"></script>
 </body>
 </html>

@@ -1,19 +1,19 @@
 {
-  "name": "dicegame",
-  "version": "1.0.0",
-  "description": "Dice Game – A multiplayer dice board game with virtual coins",
-  "main": "server.js",
+  "name": "roll-and-stake",
+  "version": "2.0.0",
+  "description": "Roll & Stake (Gundata) – Real-time multiplayer dice game on Cloudflare Workers & Durable Objects",
+  "type": "module",
+  "private": true,
   "scripts": {
-    "start": "node server.js",
-    "dev": "nodemon server.js"
-  },
-  "dependencies": {
-    "express": "^4.21.0",
-    "qrcode": "^1.5.4",
-    "socket.io": "^4.7.5",
-    "uuid": "^10.0.0"
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/rules.test.ts"
   },
   "devDependencies": {
-    "nodemon": "^3.1.0"
+    "@cloudflare/workers-types": "^4.20261224.0",
+    "qrcode-generator": "^2.0.4",
+    "typescript": "^7.1.2",
+    "wrangler": "^4.177.0"
   }
 }
