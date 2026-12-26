@@ -53,6 +53,7 @@ export class GameRoom extends DurableObject<Env> {
   private loaded = false;
   private rateBuckets = new Map<string, { count: number; resetAt: number }>();
   private signalBuckets = new Map<string, { count: number; resetAt: number }>();
+  private lookBuckets = new Map<string, { count: number; resetAt: number }>();
   private lastAppearanceAt = new Map<string, number>();
   private lastConfigAt = 0;
 
@@ -318,6 +319,19 @@ export class GameRoom extends DurableObject<Env> {
       return;
     }
 
+    if (payload.type === 'look:update') {
+      if (attachment.isSpectator) return;
+      const lb = this.lookBuckets.get(attachment.playerId);
+      if (!lb || nowMs >= lb.resetAt) {
+        this.lookBuckets.set(attachment.playerId, { count: 1, resetAt: nowMs + 2000 });
+      } else {
+        lb.count += 1;
+        if (lb.count > 45) return;
+      }
+      this.handleLookUpdate(ws, attachment, payload.yaw, payload.pitch);
+      return;
+    }
+
     // Per-player flood protection (max 25 messages per 2s)
     const bucket = this.rateBuckets.get(attachment.playerId);
     if (!bucket || nowMs >= bucket.resetAt) {
@@ -352,6 +366,9 @@ export class GameRoom extends DurableObject<Env> {
     switch (payload.type) {
       case 'appearance:update':
         await this.handleAppearanceUpdate(room, player, payload.appearance);
+        break;
+      case 'seat:pick':
+        await this.handleSeatPick(room, player, payload.seatIndex);
         break;
       case 'room:config':
         await this.handleUpdateConfig(room, player, payload.config);
@@ -719,6 +736,26 @@ export class GameRoom extends DurableObject<Env> {
     await this.syncDirectory(room);
   }
 
+  private async handleSeatPick(room: StoredRoom, player: PlayerState, rawSeat: unknown): Promise<void> {
+    if (room.phase !== 'LOBBY') {
+      this.sendToPlayer(player.id, { type: 'error', code: 'LOCKED', message: 'Seats lock after the match starts.' });
+      return;
+    }
+    if (typeof rawSeat !== 'number' || !Number.isInteger(rawSeat) || rawSeat < 0 || rawSeat >= room.config.maxPlayers) {
+      this.sendToPlayer(player.id, { type: 'error', code: 'INVALID_SEAT', message: 'Invalid seat.' });
+      return;
+    }
+    if (player.seatIndex === rawSeat) return;
+    const occupied = Object.values(room.players).some(p => !p.left && p.id !== player.id && p.seatIndex === rawSeat);
+    if (occupied) {
+      this.sendToPlayer(player.id, { type: 'error', code: 'SEAT_TAKEN', message: 'That seat is already taken.' });
+      return;
+    }
+    player.seatIndex = rawSeat;
+    await this.save();
+    this.broadcastRosterUpdate(room, Date.now());
+  }
+
   private async handleAppearanceUpdate(
     room: StoredRoom,
     player: PlayerState,
@@ -904,6 +941,11 @@ export class GameRoom extends DurableObject<Env> {
       updated.maxPlayers = Math.min(GAME_CONSTANTS.MAX_PLAYERS, activeCount);
     }
     room.config = updated;
+    // Keep all seated players inside valid 0..maxPlayers-1 indices when capacity shrinks
+    const over = Object.values(room.players).filter(p => !p.left && p.seatIndex >= updated.maxPlayers);
+    for (const p of over) {
+      p.seatIndex = pickNextSeatIndex(room.players, updated.maxPlayers);
+    }
     for (const p of Object.values(room.players)) {
       p.balance = updated.startingCoins;
       p.debt = 0;
@@ -1627,6 +1669,37 @@ export class GameRoom extends DurableObject<Env> {
     this.broadcastVoiceRoster();
   }
 
+  private handleLookUpdate(ws: WebSocket, att: WsAttachment, rawYaw: unknown, rawPitch: unknown): void {
+    const yaw = typeof rawYaw === 'number' && Number.isFinite(rawYaw)
+      ? Math.max(-0.65, Math.min(0.65, Number(rawYaw.toFixed(3))))
+      : 0;
+    const pitch = typeof rawPitch === 'number' && Number.isFinite(rawPitch)
+      ? Math.max(-0.35, Math.min(0.35, Number(rawPitch.toFixed(3))))
+      : 0;
+    ws.serializeAttachment({ ...att, lookYaw: yaw, lookPitch: pitch } satisfies WsAttachment);
+    const json = JSON.stringify({ type: 'look:update', playerId: att.playerId, yaw, pitch });
+    for (const sock of this.ctx.getWebSockets()) {
+      if (sock === ws) continue;
+      if (!this.getAttachment(sock)) continue;
+      try {
+        sock.send(json);
+      } catch {
+        // ignore closed sockets
+      }
+    }
+  }
+
+  private collectLookStates(): Array<{ playerId: string; yaw: number; pitch: number }> {
+    const out: Array<{ playerId: string; yaw: number; pitch: number }> = [];
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = this.getAttachment(ws);
+      if (!att || att.isSpectator) continue;
+      if ((att.lookYaw ?? 0) === 0 && (att.lookPitch ?? 0) === 0) continue;
+      out.push({ playerId: att.playerId, yaw: att.lookYaw ?? 0, pitch: att.lookPitch ?? 0 });
+    }
+    return out;
+  }
+
   private handleRtcSignal(
     room: StoredRoom,
     sender: WsAttachment,
@@ -1740,6 +1813,7 @@ export class GameRoom extends DurableObject<Env> {
       isSpectator,
       spectatorCount: this.countSpectators(),
       voiceStates: this.collectVoiceStates(),
+      lookStates: this.collectLookStates(),
       rematchVoteIds: room.rematchVoteIds ?? [],
       rematchEndsAt: room.rematchEndsAt ?? null,
       players: toPublicPlayers(room.players, room.hostId, room.readyPlayerIds),

@@ -26,7 +26,8 @@ import {
 import { showToast } from '../lib/toast.ts';
 import { tabletopAudio } from '../game/ambient-audio.ts';
 import { VoiceChat, type VoicePeerState } from '../game/voice-chat.ts';
-import { TabletopScene } from '../game/tabletop-scene.ts';
+import { computeSeatTransforms } from '../game/layout.ts';
+import { TabletopScene, type ViewMode } from '../game/tabletop-scene.ts';
 import { renderErrorPage, type ErrorKind } from './error-pages.ts';
 import { rollDiceFromSeed, sha256Hex } from '../../../src/rules.ts';
 import type { ChatMessage, DieValue, LeaderboardEntry, ReactionEvent, RoomSnapshot } from '../../../src/types.ts';
@@ -137,6 +138,19 @@ export function mountPlayPage(
   let pendingLeavePath: string | null = null;
   let verifiedRounds = new Map<number, 'ok' | 'fail'>();
   let lastAmbienceMatchKey = '';
+  let lastBalanceShown: number | null = null;
+  let winStreak = 0;
+  let lastStreakRound = -1;
+  let bestRoundNetSeen = 0;
+  let roundsPlayedSeen = 0;
+  let roundsWonSeen = 0;
+  let povHintDismissed = localStorage.getItem('dg_pov_hint_seen') === '1';
+  let lastLookSentAt = 0;
+  let pendingLook: { yaw: number; pitch: number } | null = null;
+  let lookFlushTimer: number | null = null;
+  const savedView = localStorage.getItem('dg_view_mode');
+  const isSmallPortrait = window.innerWidth <= 720 && window.innerWidth < window.innerHeight;
+  let viewMode: ViewMode = savedView === 'top' || savedView === 'pov' ? savedView : isSmallPortrait ? 'top' : 'pov';
 
   const sessionToken = getSessionToken();
 
@@ -541,6 +555,34 @@ export function mountPlayPage(
 
         <div class="lobby-col">
           <div class="panel-box">
+            <div class="page-head-row" style="margin-bottom:0.55rem">
+              <h2 style="margin-bottom:0">Seats</h2>
+              <span class="stat-label">${state.isSpectator ? 'View only' : 'Click an empty seat to move'}</span>
+            </div>
+            <div class="seat-map" aria-label="Table seats">
+              <div class="seat-map-table">${TABLE_LAYOUT_LABELS[state.config.tableLayout]}</div>
+              ${(() => {
+                const slots = computeSeatTransforms(state!.config.maxPlayers, false);
+                return slots
+                  .map((s, idx) => {
+                    const occupant = seatedPlayers.find(p => p.seatIndex === idx);
+                    const leftPct = 50 + (s.x / 8.2) * 100;
+                    const topPct = 50 + (s.z / 5.4) * 100;
+                    const isMe = occupant?.id === state!.myPlayerId;
+                    if (occupant) {
+                      return `<button type="button" class="seat-slot occupied${isMe ? ' me' : ''}" style="left:${leftPct.toFixed(1)}%;top:${topPct.toFixed(1)}%" disabled title="${escapeHtml(occupant.name)}">
+                        <span class="swatch-pair"><span style="background:${escapeHtml(occupant.appearance.shirtColor)}"></span><span style="background:${escapeHtml(occupant.appearance.trouserColor)}"></span></span>
+                        <span class="seat-name">${escapeHtml(occupant.name)}</span>
+                      </button>`;
+                    }
+                    return `<button type="button" class="seat-slot empty" data-pick-seat="${idx}" style="left:${leftPct.toFixed(1)}%;top:${topPct.toFixed(1)}%" ${state!.isSpectator ? 'disabled' : ''}>Seat ${idx + 1}</button>`;
+                  })
+                  .join('');
+              })()}
+            </div>
+          </div>
+
+          <div class="panel-box">
             <h2>Settings</h2>
             <div style="margin-bottom:0.9rem">
               <span class="field-label">Table layout</span>
@@ -626,6 +668,13 @@ export function mountPlayPage(
       });
     });
 
+    main.querySelectorAll('[data-pick-seat]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const idx = Number((btn as HTMLElement).dataset.pickSeat);
+        if (Number.isInteger(idx)) send({ type: 'seat:pick', seatIndex: idx });
+      });
+    });
+
     const claimBtn = main.querySelector('#btn-claim-host') as HTMLButtonElement;
     if (!isHost && state.hostCanBeClaimedAt && Date.now() + clockOffsetMs >= state.hostCanBeClaimedAt) {
       claimBtn.hidden = false;
@@ -682,6 +731,7 @@ export function mountPlayPage(
             <div class="stat-inline" id="hud-bal-wrap">
               <span class="stat-label">Bal</span>
               <span id="hud-balance" class="stat-value tabular">₹0</span>
+              <span id="hud-streak" class="streak-tag" hidden></span>
             </div>
             <div class="stat-inline" id="hud-debt-wrap" hidden>
               <span class="stat-label">Debt</span>
@@ -698,17 +748,23 @@ export function mountPlayPage(
           </div>
 
           <div class="gh-right">
+            <button id="btn-view-toggle" class="btn btn-sm" type="button" title="Switch camera view">${viewMode === 'pov' ? 'Top' : 'POV'}</button>
             <button id="btn-voice-toggle" class="btn btn-sm" type="button">Mic</button>
             <button id="btn-rolls-toggle" class="btn btn-sm" type="button">Rolls</button>
             <button id="btn-audio-toggle" class="btn btn-sm" type="button">Audio</button>
             <button id="btn-leave-game" class="btn btn-sm" type="button">Leave</button>
           </div>
+          <div class="header-timer-track" aria-hidden="true"><div id="hud-timer-bar" class="header-timer-fill"></div></div>
         </header>
 
         <div class="scene-stage" id="scene-stage">
           <canvas id="tabletop-canvas" aria-label="Dice table"></canvas>
           <div class="stage-overlay" id="stage-labels"></div>
+          <div id="hot-cold-strip" class="hot-cold-strip" hidden></div>
+          <div id="pov-cell-pill" class="pov-cell-pill tabular" hidden></div>
+          <div id="pov-drag-hint" class="pov-drag-hint" ${viewMode === 'pov' && !povHintDismissed ? '' : 'hidden'}>Drag to look · double-click to reset</div>
           <div id="payout-banner" class="payout-banner" hidden></div>
+          <button id="btn-pov-reset" class="btn btn-sm btn-pov-reset" type="button" hidden>Reset view</button>
 
           <div class="audio-pop" id="audio-popover" hidden>
             <div class="audio-row">
@@ -781,6 +837,22 @@ export function mountPlayPage(
     `;
 
     root.querySelector('#btn-leave-game')?.addEventListener('click', () => requestLeave('/'));
+    root.querySelector('#btn-view-toggle')?.addEventListener('click', () => {
+      viewMode = viewMode === 'pov' ? 'top' : 'pov';
+      localStorage.setItem('dg_view_mode', viewMode);
+      const toggleBtn = root.querySelector('#btn-view-toggle') as HTMLButtonElement | null;
+      if (toggleBtn) toggleBtn.textContent = viewMode === 'pov' ? 'Top' : 'POV';
+      scene?.setViewMode(viewMode);
+      const resetBtn = root.querySelector('#btn-pov-reset') as HTMLElement | null;
+      if (resetBtn) resetBtn.hidden = viewMode !== 'pov' || !(scene?.isPovMoved() ?? false);
+      const hintEl = root.querySelector('#pov-drag-hint') as HTMLElement | null;
+      if (hintEl) hintEl.hidden = viewMode !== 'pov' || povHintDismissed;
+      const pill = root.querySelector('#pov-cell-pill') as HTMLElement | null;
+      if (pill && viewMode === 'top') pill.hidden = true;
+    });
+    root.querySelector('#btn-pov-reset')?.addEventListener('click', () => {
+      scene?.resetPovCamera();
+    });
     root.querySelector('#btn-voice-toggle')?.addEventListener('click', () => {
       voice.toggleMic();
     });
@@ -910,8 +982,63 @@ export function mountPlayPage(
         webglErr.hidden = false;
         webglErr.innerHTML = `<h2>${escapeHtml(message)}</h2>`;
       },
+      onPovOffsetChange: isMoved => {
+        const resetBtn = root.querySelector('#btn-pov-reset') as HTMLElement | null;
+        if (resetBtn) resetBtn.hidden = !isMoved || viewMode !== 'pov';
+        if (isMoved && !povHintDismissed) {
+          povHintDismissed = true;
+          localStorage.setItem('dg_pov_hint_seen', '1');
+          const hintEl = root.querySelector('#pov-drag-hint') as HTMLElement | null;
+          if (hintEl) hintEl.hidden = true;
+        }
+      },
+      onDieLand: (idx, tension) => {
+        tabletopAudio.playDieTap(tension ? idx + 2 : idx * 0.7);
+      },
+      onHoverCellChange: (cell, px, py) => {
+        const pill = root.querySelector('#pov-cell-pill') as HTMLElement | null;
+        if (!pill) return;
+        if (!cell || viewMode !== 'pov' || !state || state.phase !== 'BETTING' || state.isSpectator) {
+          pill.hidden = true;
+          return;
+        }
+        pill.hidden = false;
+        pill.textContent = `#${cell} · ${CURRENCY_META[selectedDenom].label}`;
+        pill.style.left = `${px}px`;
+        pill.style.top = `${Math.max(26, py - 18)}px`;
+      },
+      onLookChange: (yaw, pitch) => {
+        if (!state || state.isSpectator) return;
+        const sendLookNow = (y: number, p: number) => {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'look:update', yaw: Number(y.toFixed(3)), pitch: Number(p.toFixed(3)) }));
+          }
+          lastLookSentAt = performance.now();
+        };
+        const now = performance.now();
+        if (now - lastLookSentAt >= 85) {
+          if (lookFlushTimer !== null) {
+            clearTimeout(lookFlushTimer);
+            lookFlushTimer = null;
+          }
+          pendingLook = null;
+          sendLookNow(yaw, pitch);
+        } else {
+          pendingLook = { yaw, pitch };
+          if (lookFlushTimer === null) {
+            lookFlushTimer = window.setTimeout(() => {
+              lookFlushTimer = null;
+              if (pendingLook) {
+                const p = pendingLook;
+                pendingLook = null;
+                sendLookNow(p.yaw, p.pitch);
+              }
+            }, 90);
+          }
+        }
+      },
     });
-    scene.init(state?.config.tableLayout ?? 'classic');
+    scene.init(state?.config.tableLayout ?? 'classic', viewMode);
     startClockLoop();
   };
 
@@ -945,11 +1072,17 @@ export function mountPlayPage(
       })
       .join('');
 
+    const myStatsHtml =
+      state.isSpectator || roundsPlayedSeen === 0
+        ? ''
+        : `<div class="roll-my-stats tabular"><span>Played <strong>${roundsPlayedSeen}</strong></span><span>Won <strong>${roundsWonSeen}</strong></span><span>Best <strong>${bestRoundNetSeen > 0 ? `+${formatRupees(bestRoundNetSeen)}` : '—'}</strong></span></div>`;
+
     el.innerHTML = `
       <div class="page-head-row" style="margin-bottom:0.45rem">
         <strong style="font-size:0.84rem">Recent rolls</strong>
         <button id="btn-rolls-close" class="btn btn-sm" type="button">×</button>
       </div>
+      ${myStatsHtml}
       <div class="roll-commit tabular">Commit: ${escapeHtml(commit)}…<br>Seed: ${escapeHtml(seed)}${state.revealedRoundSeed ? '…' : ''}</div>
       <div class="roll-list">${rows || '<span class="muted" style="font-size:0.8rem">No rolls yet</span>'}</div>
     `;
@@ -1036,9 +1169,67 @@ export function mountPlayPage(
     dock.hidden = state.isSpectator;
     voiceBtn.hidden = state.isSpectator;
 
-    (root.querySelector('#hud-balance') as HTMLElement).textContent = formatRupees(fin.balance);
+    const balEl = root.querySelector('#hud-balance') as HTMLElement;
+    balEl.textContent = formatRupees(fin.balance);
+    if (lastBalanceShown !== null && fin.balance !== lastBalanceShown) {
+      balEl.classList.remove('bal-pulse-up', 'bal-pulse-down');
+      void balEl.offsetWidth;
+      balEl.classList.add(fin.balance > lastBalanceShown ? 'bal-pulse-up' : 'bal-pulse-down');
+    }
+    lastBalanceShown = fin.balance;
     debtWrap.hidden = state.isSpectator || fin.debt <= 0;
     (root.querySelector('#hud-debt') as HTMLElement).textContent = formatRupees(fin.debt);
+
+    // Private win-streak & personal-best mastery tracking
+    const streakEl = root.querySelector('#hud-streak') as HTMLElement | null;
+    if (state.phase === 'PAYOUT' && fin.lastPayout && lastStreakRound !== state.round) {
+      lastStreakRound = state.round;
+      roundsPlayedSeen += 1;
+      if (fin.lastPayout.net > 0) {
+        winStreak += 1;
+        roundsWonSeen += 1;
+        if (fin.lastPayout.net > bestRoundNetSeen) {
+          const prevBest = bestRoundNetSeen;
+          bestRoundNetSeen = fin.lastPayout.net;
+          if (prevBest > 0) showToast(`New best round: +${formatRupees(bestRoundNetSeen)}`, 'ok', 2200);
+        }
+      } else {
+        winStreak = 0;
+      }
+    } else if (state.phase === 'LOBBY') {
+      winStreak = 0;
+      lastStreakRound = -1;
+      bestRoundNetSeen = 0;
+      roundsPlayedSeen = 0;
+      roundsWonSeen = 0;
+    }
+    if (streakEl) {
+      streakEl.hidden = state.isSpectator || winStreak < 2;
+      streakEl.textContent = `${winStreak}W`;
+    }
+
+    // Subtle Hot/Cold frequency strip from last 10 rolls
+    const hcEl = root.querySelector('#hot-cold-strip') as HTMLElement | null;
+    if (hcEl) {
+      const recent = state.history.slice(-10);
+      if (recent.length === 0 || state.phase === 'ENDED') {
+        hcEl.hidden = true;
+      } else {
+        const totals = [0, 0, 0, 0, 0, 0, 0];
+        for (const r of recent) {
+          for (const v of r.results) totals[v] = (totals[v] || 0) + 1;
+        }
+        const maxC = Math.max(...totals.slice(1));
+        const minC = Math.min(...totals.slice(1));
+        hcEl.hidden = false;
+        hcEl.innerHTML = ([1, 2, 3, 4, 5, 6] as const)
+          .map(n => {
+            const cls = totals[n] === maxC && maxC > minC ? ' hot' : totals[n] === minC && maxC > minC ? ' cold' : '';
+            return `<span class="hc-cell tabular${cls}"><strong>${n}</strong><em>${totals[n]}</em></span>`;
+          })
+          .join('');
+      }
+    }
     syncVoiceButtons();
 
     const tag = root.querySelector('#hud-state-tag') as HTMLElement;
@@ -1086,9 +1277,9 @@ export function mountPlayPage(
       const rKey = `${state.round}:${state.rollStartedAt}`;
       if (rKey !== lastRollSfxKey) {
         lastRollSfxKey = rKey;
-        for (let i = 0; i < 6; i++) {
-          setTimeout(() => tabletopAudio.playDieTap(), i * 140 + 700);
-        }
+        // Soft initial toss rattle; staggered landing taps play via onDieLand in PAYOUT
+        tabletopAudio.playDieTap(-1);
+        setTimeout(() => tabletopAudio.playDieTap(0.2), 180);
       }
     }
 
@@ -1134,6 +1325,7 @@ export function mountPlayPage(
     if (scene) {
       scene.updateState({
         layout: state.config.tableLayout,
+        maxPlayers: state.config.maxPlayers,
         players: state.players,
         myPlayerId: state.myPlayerId,
         phase: state.phase,
@@ -1147,6 +1339,11 @@ export function mountPlayPage(
         tableNotes: state.tableNotes ?? [],
         disclosedNotes: state.finalDisclosure?.mixedNotesByRegion ?? null,
       });
+      if (Array.isArray(state.lookStates)) {
+        for (const ls of state.lookStates) {
+          scene.setPlayerLook(ls.playerId, ls.yaw, ls.pitch);
+        }
+      }
     }
   };
 
@@ -1176,12 +1373,34 @@ export function mountPlayPage(
       )
       .join('');
 
+    const lb = state.finalDisclosure.leaderboard;
+    const hl = state.finalDisclosure.highlights;
+    const leader = lb[0];
+    const boldest = [...lb].sort((a, b) => b.totalWagered - a.totalWagered)[0];
+    const storyCards: string[] = [];
+    if (leader) {
+      storyCards.push(`<div class="story-card"><span class="story-kicker">${leader.netResult > 0 ? 'Top Winner' : 'Table Leader'}</span><strong>${escapeHtml(leader.name)}</strong><em class="tabular">${leader.netResult > 0 ? '+' : ''}${formatRupees(leader.netResult)}</em></div>`);
+    }
+    if (hl.hotNumber && hl.hotCount > 0) {
+      storyCards.push(`<div class="story-card"><span class="story-kicker">Hot Number</span><strong>Number ${hl.hotNumber}</strong><em class="tabular">${hl.hotCount} hits</em></div>`);
+    }
+    if (boldest && boldest.totalWagered > 0) {
+      storyCards.push(`<div class="story-card"><span class="story-kicker">Boldest Player</span><strong>${escapeHtml(boldest.name)}</strong><em class="tabular">${formatRupees(boldest.totalWagered)} staked</em></div>`);
+    }
+
+    const voterNames = (state.rematchVoteIds ?? [])
+      .map(id => state!.players.find(p => p.id === id)?.name)
+      .filter((n): n is string => Boolean(n));
+    const voterHint = voterNames.length > 0 && state.rematchEndsAt === null ? `${voterNames[0]} wants a rematch` : '';
+
     wrap.innerHTML = `
       <div class="scoreboard-card">
         <div class="page-head-row" style="margin-bottom:0">
           <h2>Standings</h2>
-          <span class="stat-label tabular">${state.finalDisclosure.highlights.totalRounds} rounds</span>
+          <span class="stat-label tabular">${hl.totalRounds} rounds</span>
         </div>
+
+        ${storyCards.length > 0 ? `<div class="story-row">${storyCards.join('')}</div>` : ''}
 
         <div class="sb-table-wrap">
           <table class="sb-table">
@@ -1203,7 +1422,7 @@ export function mountPlayPage(
         </div>
 
         <div class="sb-footer-row">
-          <div id="sb-rematch-status" class="stat-label tabular"></div>
+          <div id="sb-rematch-status" class="stat-label tabular">${escapeHtml(voterHint)}</div>
           <div class="sb-actions">
             <button id="btn-sb-png" class="btn btn-sm" type="button">Save PNG</button>
             <button id="btn-sb-home" class="btn btn-sm" type="button">Home</button>
@@ -1257,11 +1476,22 @@ export function mountPlayPage(
               : '--';
         }
         const rmEl = root.querySelector('#sb-rematch-status') as HTMLElement | null;
-        if (rmEl) {
-          rmEl.textContent =
-            state.phase === 'ENDED' && state.rematchEndsAt !== null
-              ? `Next match in ${Math.max(0, Math.ceil((state.rematchEndsAt - now) / 1000))}s`
-              : '';
+        if (rmEl && state.phase === 'ENDED' && state.rematchEndsAt !== null) {
+          rmEl.textContent = `Next match in ${Math.max(0, Math.ceil((state.rematchEndsAt - now) / 1000))}s`;
+        }
+        // Smooth bet-timer progress hairline along header bottom
+        const barEl = root.querySelector('#hud-timer-bar') as HTMLElement | null;
+        if (barEl) {
+          if (state.phase === 'BETTING' && state.phaseEndsAt !== null) {
+            const totalMs = Math.max(1000, state.config.bettingSeconds * 1000);
+            const leftMs = Math.max(0, state.phaseEndsAt - now);
+            const pct = Math.min(100, (leftMs / totalMs) * 100);
+            barEl.style.width = `${pct.toFixed(1)}%`;
+            barEl.className = `header-timer-fill${leftMs < 5000 ? ' urgent' : pct < 45 ? ' warn' : ''}`;
+          } else {
+            barEl.style.width = '0%';
+            barEl.className = 'header-timer-fill';
+          }
         }
       }
       clockRaf = requestAnimationFrame(loop);
@@ -1387,6 +1617,10 @@ export function mountPlayPage(
         voice.updateRoster(msg.voiceStates as VoicePeerState[]);
         return;
       }
+      if (msg.type === 'look:update' && typeof msg.playerId === 'string' && scene) {
+        scene.setPlayerLook(msg.playerId, Number(msg.yaw) || 0, Number(msg.pitch) || 0);
+        return;
+      }
       if (msg.type === 'rtc:signal' && typeof msg.fromPlayerId === 'string') {
         voice.handleSignal(
           msg.fromPlayerId,
@@ -1498,6 +1732,7 @@ export function mountPlayPage(
       tabletopAudio.dispose();
       if (pingTimer !== null) clearInterval(pingTimer);
       if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+      if (lookFlushTimer !== null) clearTimeout(lookFlushTimer);
       if (ws) {
         try {
           ws.close(1000, 'Navigated away');

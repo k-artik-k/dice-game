@@ -259,6 +259,7 @@ export interface RoomSnapshot {
   isSpectator: boolean;
   spectatorCount: number;
   voiceStates: Array<{ playerId: string; active: boolean; muted: boolean }>;
+  lookStates: Array<{ playerId: string; yaw: number; pitch: number }>;
   rematchVoteIds: string[];
   rematchEndsAt: number | null;
   players: PublicPlayer[];
@@ -322,6 +323,7 @@ export type ClientMessage =
       appearance?: Partial<PlayerAppearance>;
     }
   | { type: 'appearance:update'; appearance: Partial<PlayerAppearance> }
+  | { type: 'seat:pick'; seatIndex: number }
   | { type: 'room:config'; config: Partial<RoomConfig> & { pin?: string } }
   | { type: 'room:rotate-code' }
   | { type: 'player:kick'; playerId: string }
@@ -340,6 +342,7 @@ export type ClientMessage =
   | { type: 'reaction:send'; reaction: ReactionType }
   | { type: 'chat:send'; text: string }
   | { type: 'voice:state'; active: boolean; muted: boolean }
+  | { type: 'look:update'; yaw: number; pitch: number }
   | {
       type: 'rtc:signal';
       toPlayerId: string;
@@ -352,4 +355,6 @@ export interface WsAttachment {
   isSpectator?: boolean;
   voiceActive?: boolean;
   voiceMuted?: boolean;
+  lookYaw?: number;
+  lookPitch?: number;
 }

@@ -67,10 +67,15 @@ stateDiagram-v2
 - Server validates target existence/connection, blocks spectators, and stamps `fromPlayerId` authoritatively on every relayed `rtc:signal`.
 - Remote/local audio activity is sampled via Web Audio `AnalyserNode` to drive green speaking indicators.
 
-## Rendering & Performance
+## Rendering, Blender Assets & Performance
 
-- **Route-level splitting**: `client/src/main.ts` dynamically imports `pages/play.ts` only for `/play/:code`. `three` is isolated into the `three-vendor` chunk so `/`, `/rooms`, `/create`, `/rules`, and error pages never download Three.js.
+- **Route-level splitting**: `client/src/main.ts` dynamically imports `pages/play.ts` only for `/play/:code`. `three` is isolated into the `three-vendor` chunk so `/`, `/rooms`, `/create`, `/rules`, and error pages never download Three.js or GLBs.
 - **Bundled fonts**: Only Latin subsets (`@fontsource/bitter` 600/700 and `@fontsource/ibm-plex-sans` 400–700) are imported.
-- **Procedural 3D assets**: Zero `.glb` network requests; board sheets (`2048px`), mineral sand + bump map (`768px`), engraved `GAME` banknotes (`1024×480`), shaded dice (`512px`), and `×2`–`×6` badges are generated once via offscreen canvases with max GPU anisotropy.
-- **Fixed camera & responsive seats**: Orthographic camera stays locked exactly 90° overhead; portrait screens switch `computeSeatTransforms()` to top/bottom seating so the board remains full width.
-- **Resource & tab hygiene**: Stops rendering when `document.hidden`, disposes Three.js geometries/materials/renderer on exit, and stops ambient audio nodes cleanly on `ENDED` or unmount.
+- **Blender 5.3.1 PBR low-poly GLBs (`public/assets/game/`, `~498 KB` total)** cached across room switches via `client/src/game/assets.ts` with instant procedural fallback:
+  - `table.glb`: Beveled dark walnut plank table (`5.0 × 2.8 × 0.77 m`) with aged brass feet and baked `512×512` straight walnut grain albedo, roughness, and normal maps.
+  - `die.glb`: Rounded beveled ivory die (`188` tris) with embedded `768×512` pip albedo/roughness/normal atlas matching Three.js `DIE_UP_ROTATIONS`.
+  - `notes.glb`: 8 distinct folded/creased/curled/crumpled cotton banknote meshes (`34.2 KB`) mapped onto `1024×480` denomination `CanvasTexture`s (`flipY = false` for glTF UV orientation) chosen deterministically per `note.id` hash.
+  - `character.glb`: Rigged beveled low-poly human (`1,236` tris) with separate `Shirt`, `Trousers`, `Skin`, `Hair`, `Shoes`, `Eyes` material slots and 8 NLA actions (`Idle`, `LeanPit`, `Celebrate`, `Laugh`, `Shock`, `Disappointed`, `Angry`, `Facepalm`).
+  - `rooster.glb`, `npc.glb`, `palm.glb`: Animated roaming roosters (`Walk`/`Peck`, safe keep-out box outside table & player ring), strolling earth-toned villager NPCs (`Walk`), and distant curved coconut palms (hidden in `Top` mode).
+- **Fixed world seats & live gaze sync**: `computeSeatTransforms(maxPlayers)` interleaves seats across `bottom → top → left → right` so 2 players always face each other. `POV` anchors at the viewer's fixed seat (hiding self-avatar; widening FOV for side seats). Dragging emits throttled `look:update` (`±0.65 / ±0.35`, zero SQLite writes) stored on WS attachments and applied smoothly to each character's `Head` (`local +Y` yaw, `local +X` pitch) and `Chest` (`24%`) bones after `mixer.update(dt)`.
+- **Dual-view framing & hygiene**: `Top` stays fixed 90° orthographic with no fog/palms; `POV` adds a time-of-day sky dome gradient and `FogExp2`. Pauses rendering when `document.hidden`, protects shared cached GLB buffers during `dispose()`, keeps disconnected players as translucent `Away` silhouettes, and stops ambient audio/rooster timers cleanly on `ENDED` or unmount.

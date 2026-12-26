@@ -87,6 +87,21 @@ export function createBoardSheetTexture(layout: TableLayout = 'classic', maxAnis
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(String(cell.number), x + w / 2, y + h / 2 + fontPx * 0.04);
+
+    // Subtle playing-card inverted corner index so players seated opposite read numbers upright
+    const miniPx = Math.round(Math.min(w, h) * 0.14);
+    ctx.font = `700 ${miniPx}px "Bitter", Georgia, serif`;
+    ctx.fillStyle = 'rgba(110, 56, 36, 0.58)';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(String(cell.number), x + 28, y + h - 22);
+    ctx.save();
+    ctx.translate(x + w - 28, y + 22);
+    ctx.rotate(Math.PI);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(String(cell.number), 0, 0);
+    ctx.restore();
   }
 
   // Dice throw pit area — subtle darker matte linen/wood rolling surface

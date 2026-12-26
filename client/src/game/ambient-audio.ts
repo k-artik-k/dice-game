@@ -12,6 +12,7 @@ export class TabletopAudio {
   private running = false;
   private ambienceAllowed = false;
   private birdTimer: number | null = null;
+  private roosterTimer: number | null = null;
   private sources: AudioScheduledSourceNode[] = [];
   private bedNodes: AudioNode[] = [];
 
@@ -80,6 +81,10 @@ export class TabletopAudio {
     if (this.birdTimer !== null) {
       clearTimeout(this.birdTimer);
       this.birdTimer = null;
+    }
+    if (this.roosterTimer !== null) {
+      clearTimeout(this.roosterTimer);
+      this.roosterTimer = null;
     }
     if (this.ambienceGain && this.ctx) {
       try {
@@ -218,8 +223,56 @@ export class TabletopAudio {
     this.sources.push(crowdSrc, crowdLfo);
     this.bedNodes.push(crowdFilter, crowdGain, crowdLfo, crowdDepth);
 
-    // 3. Occasional distant birds
+    // 3. Occasional distant birds & rare soft rooster crow
     this.scheduleNextBird();
+    this.scheduleNextRooster();
+  }
+
+  private scheduleNextRooster(): void {
+    const delayMs = 28000 + Math.random() * 38000;
+    this.roosterTimer = window.setTimeout(() => {
+      if (!this.running || !this.ctx || !this.ambienceGain || this.ambienceMuted) {
+        if (this.running) this.scheduleNextRooster();
+        return;
+      }
+      if (this.ctx.state === 'running' && !document.hidden) {
+        this.playDistantRoosterCrow();
+      }
+      this.scheduleNextRooster();
+    }, delayMs);
+  }
+
+  private playDistantRoosterCrow(): void {
+    if (!this.ctx || !this.ambienceGain) return;
+    const now = this.ctx.currentTime;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.value = 1150;
+    filter.Q.value = 1.6;
+    filter.connect(this.ambienceGain);
+
+    // Classic 4-syllable soft distant cock-a-doodle-doo contour
+    const notes: Array<[number, number, number, number]> = [
+      [0.0,  0.14, 620, 760],
+      [0.16, 0.14, 880, 960],
+      [0.32, 0.16, 740, 820],
+      [0.50, 0.62, 1020, 640],
+    ];
+    for (const [offset, dur, f0, f1] of notes) {
+      const t = now + offset;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(f0, t);
+      osc.frequency.exponentialRampToValueAtTime(f1, t + dur);
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.linearRampToValueAtTime(0.011, t + 0.03);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      osc.connect(gain);
+      gain.connect(filter);
+      osc.start(t);
+      osc.stop(t + dur + 0.02);
+    }
   }
 
   private scheduleNextBird(): void {
@@ -287,23 +340,24 @@ export class TabletopAudio {
     src.start(now);
   }
 
-  public playDieTap(): void {
+  public playDieTap(pitchBoost = 0): void {
     if (this.sfxMuted || !this.ctx || !this.sfxGain || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
     osc.type = 'triangle';
-    osc.frequency.setValueAtTime(420 + Math.random() * 140, now);
-    osc.frequency.exponentialRampToValueAtTime(190, now + 0.045);
+    const startFreq = 420 + pitchBoost * 55 + Math.random() * 60;
+    osc.frequency.setValueAtTime(startFreq, now);
+    osc.frequency.exponentialRampToValueAtTime(startFreq * 0.46, now + 0.048);
 
     gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(0.08, now + 0.005);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
+    gain.gain.linearRampToValueAtTime(0.085, now + 0.005);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
 
     osc.connect(gain);
     gain.connect(this.sfxGain);
     osc.start(now);
-    osc.stop(now + 0.06);
+    osc.stop(now + 0.065);
   }
 
   public playPayout(won: boolean): void {

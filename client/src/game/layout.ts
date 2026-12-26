@@ -173,7 +173,6 @@ export function computeSeatTransforms(count: number, portrait = false): SeatTran
 
   const map = portrait ? portraitMap : landscapeMap;
   const [leftN, rightN, bottomN, topN] = map[Math.min(10, Math.max(1, count))] ?? [0, 0, 5, 5];
-  const seats: SeatTransform[] = [];
   const faceCenter = (x: number, z: number) => Math.atan2(-x, -z);
   const spread = (n: number, span: number) => {
     if (n <= 0) return [] as number[];
@@ -183,22 +182,96 @@ export function computeSeatTransforms(count: number, portrait = false): SeatTran
 
   const tbSpan = portrait ? 3.8 : 3.3;
 
+  // Interleave seats across opposing edges so 2 players sit directly across each other
+  // even inside a 10-seat room, while seatIndex stays fixed when others join or leave.
+  const leftSeats: SeatTransform[] = [];
+  const rightSeats: SeatTransform[] = [];
+  const bottomSeats: SeatTransform[] = [];
+  const topSeats: SeatTransform[] = [];
+
   spread(leftN, 1.85).forEach((z, i) => {
     const x = -(halfW + sideDist + (leftN >= 3 && i === 1 ? 0.14 : 0));
-    seats.push({ x, z, rotationY: faceCenter(x, z), side: 'left' });
+    leftSeats.push({ x, z, rotationY: faceCenter(x, z), side: 'left' });
   });
   spread(rightN, 1.85).forEach((z, i) => {
     const x = halfW + sideDist + (rightN >= 3 && i === 1 ? 0.14 : 0);
-    seats.push({ x, z, rotationY: faceCenter(x, z), side: 'right' });
+    rightSeats.push({ x, z, rotationY: faceCenter(x, z), side: 'right' });
   });
   spread(bottomN, tbSpan).forEach(x => {
     const z = halfD + sideDist - 0.04;
-    seats.push({ x, z, rotationY: faceCenter(x, z), side: 'bottom' });
+    bottomSeats.push({ x, z, rotationY: faceCenter(x, z), side: 'bottom' });
   });
   spread(topN, tbSpan).forEach(x => {
     const z = -(halfD + sideDist - 0.04);
-    seats.push({ x, z, rotationY: faceCenter(x, z), side: 'top' });
+    topSeats.push({ x, z, rotationY: faceCenter(x, z), side: 'top' });
   });
 
-  return seats.slice(0, count);
+  // Order center indices first on each edge
+  const centerOrder = (arr: SeatTransform[]) => {
+    if (arr.length <= 2) return arr;
+    const mid = Math.floor(arr.length / 2);
+    return [arr[mid], ...arr.filter((_, i) => i !== mid)];
+  };
+  const b = centerOrder(bottomSeats);
+  const t = centerOrder(topSeats);
+  const l = centerOrder(leftSeats);
+  const r = centerOrder(rightSeats);
+
+  const ordered: SeatTransform[] = [];
+  const maxLen = Math.max(b.length, t.length, l.length, r.length);
+  for (let i = 0; i < maxLen; i++) {
+    if (b[i]) ordered.push(b[i]);
+    if (t[i]) ordered.push(t[i]);
+    if (l[i]) ordered.push(l[i]);
+    if (r[i]) ordered.push(r[i]);
+  }
+  return ordered.slice(0, count);
+}
+
+/**
+ * In 3D POV mode, the viewing player is always hidden on the bottom-front (+Z) edge.
+ * All other participants distribute evenly along left, far (-Z), and right edges facing the viewer/table.
+ */
+export function computePovOtherSeats(otherCount: number): SeatTransform[] {
+  if (otherCount <= 0) return [];
+  const halfW = BOARD_SPEC.tableWidth / 2;
+  const halfD = BOARD_SPEC.tableDepth / 2;
+  const sideDist = 0.80;
+
+  // [leftN, rightN, topN] — never place anyone on the viewer's front edge (+Z)
+  const povMap: Record<number, [number, number, number]> = {
+    1: [0, 0, 1],
+    2: [1, 1, 0],
+    3: [1, 1, 1],
+    4: [1, 1, 2],
+    5: [1, 1, 3],
+    6: [2, 2, 2],
+    7: [2, 2, 3],
+    8: [2, 2, 4],
+    9: [3, 3, 3],
+  };
+
+  const [leftN, rightN, topN] = povMap[Math.min(9, Math.max(1, otherCount))] ?? [3, 3, 3];
+  const seats: SeatTransform[] = [];
+  const faceCenter = (x: number, z: number) => Math.atan2(-x, -z);
+  const spread = (n: number, span: number) => {
+    if (n <= 0) return [] as number[];
+    if (n === 1) return [0];
+    return Array.from({ length: n }, (_, i) => -span / 2 + (i / (n - 1)) * span);
+  };
+
+  spread(topN, 3.6).forEach(x => {
+    const z = -(halfD + sideDist - 0.06);
+    seats.push({ x, z, rotationY: faceCenter(x, z), side: 'top' });
+  });
+  spread(leftN, 1.9).forEach(z => {
+    const x = -(halfW + sideDist);
+    seats.push({ x, z, rotationY: faceCenter(x, z), side: 'left' });
+  });
+  spread(rightN, 1.9).forEach(z => {
+    const x = halfW + sideDist;
+    seats.push({ x, z, rotationY: faceCenter(x, z), side: 'right' });
+  });
+
+  return seats.slice(0, otherCount);
 }

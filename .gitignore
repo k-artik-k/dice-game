@@ -27,3 +27,4 @@ build/
 tmp/
 temp/
 coverage/
+*.blend1

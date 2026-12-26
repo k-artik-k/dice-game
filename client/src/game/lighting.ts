@@ -14,6 +14,9 @@ export interface LightingProfile {
   sunIntensity: number;
   sunPos: [number, number, number];
   backgroundHex: string;
+  skyTopHex: string;
+  skyHorizonHex: string;
+  fogHex: string;
   sandTint: number;
   incenseEmberIntensity: number;
 }
@@ -31,6 +34,9 @@ const PROFILES: Record<TimeOfDayBand, LightingProfile> = {
     sunIntensity: 1.45,
     sunPos: [-6, 9, -4],
     backgroundHex: '#A68964',
+    skyTopHex: '#7A99B8',
+    skyHorizonHex: '#EAD5B4',
+    fogHex: '#DEC7A4',
     sandTint: 0xffe8c8,
     incenseEmberIntensity: 1.3,
   },
@@ -46,6 +52,9 @@ const PROFILES: Record<TimeOfDayBand, LightingProfile> = {
     sunIntensity: 1.55,
     sunPos: [2.5, 11, -3],
     backgroundHex: '#AC8F68',
+    skyTopHex: '#6F98C4',
+    skyHorizonHex: '#DFD2BC',
+    fogHex: '#D6C5A9',
     sandTint: 0xfff3de,
     incenseEmberIntensity: 1.0,
   },
@@ -61,6 +70,9 @@ const PROFILES: Record<TimeOfDayBand, LightingProfile> = {
     sunIntensity: 1.35,
     sunPos: [7, 6.5, 3],
     backgroundHex: '#8E6F4E',
+    skyTopHex: '#514D69',
+    skyHorizonHex: '#E0A87A',
+    fogHex: '#C79B74',
     sandTint: 0xe8c79d,
     incenseEmberIntensity: 1.9,
   },
@@ -77,6 +89,9 @@ const PROFILES: Record<TimeOfDayBand, LightingProfile> = {
     sunIntensity: 0.92,
     sunPos: [1, 10, 1],
     backgroundHex: '#5E554B',
+    skyTopHex: '#1D2736',
+    skyHorizonHex: '#464A52',
+    fogHex: '#4A4641',
     sandTint: 0xb2a594,
     incenseEmberIntensity: 2.5,
   },
